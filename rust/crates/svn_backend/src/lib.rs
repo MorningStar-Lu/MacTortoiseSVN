@@ -118,6 +118,9 @@ impl CommandRunner for SystemCommandRunner {
         cwd: Option<&Path>,
     ) -> Result<CommandOutput, SvnError> {
         let mut command = Command::new(program);
+        // parse_committed_revision expects English output, with UTF-8 paths and messages.
+        #[cfg(target_os = "macos")]
+        command.env("LC_ALL", "en_US.UTF-8");
         command.args(args);
 
         if let Some(working_directory) = cwd {
@@ -164,6 +167,7 @@ impl StatusDepth {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StatusOptions {
+    pub include_normal: bool,
     pub include_ignored: bool,
     pub include_unversioned: bool,
     pub depth: StatusDepth,
@@ -172,6 +176,7 @@ pub struct StatusOptions {
 impl Default for StatusOptions {
     fn default() -> Self {
         Self {
+            include_normal: false,
             include_ignored: false,
             include_unversioned: true,
             depth: StatusDepth::Infinity,
@@ -293,6 +298,7 @@ impl<R: CommandRunner> CommandLineSvnBackend<R> {
         if force {
             args.push("--force".to_string());
         }
+        args.push("--".to_string());
         args.extend(
             paths
                 .iter()
@@ -305,7 +311,12 @@ impl<R: CommandRunner> CommandLineSvnBackend<R> {
     }
 
     pub fn commit(&self, paths: &[PathBuf], message: &str) -> Result<Option<i64>, SvnError> {
-        let mut args = vec!["commit".to_string(), "-m".to_string(), message.to_string()];
+        let mut args = vec![
+            "commit".to_string(),
+            "-m".to_string(),
+            message.to_string(),
+            "--".to_string(),
+        ];
         args.extend(
             paths
                 .iter()
@@ -339,6 +350,9 @@ impl<R: CommandRunner> StatusProvider for CommandLineSvnBackend<R> {
         options: &StatusOptions,
     ) -> Result<Vec<SvnStatusEntry>, SvnError> {
         let mut args = vec!["status".to_string(), "--xml".to_string()];
+        if options.include_normal {
+            args.push("--verbose".to_string());
+        }
         if options.include_ignored {
             args.push("--no-ignore".to_string());
         }
@@ -346,6 +360,7 @@ impl<R: CommandRunner> StatusProvider for CommandLineSvnBackend<R> {
             args.push("--depth".to_string());
             args.push(options.depth.as_cli_arg().to_string());
         }
+        args.push("--".to_string());
         args.push(path_to_string(root)?);
 
         let output = self.run_checked(&args, Some(root))?;
@@ -385,7 +400,14 @@ pub fn parse_status_xml(
         let props =
             extract_attribute(wc_opening_tag, "props").unwrap_or_else(|| "none".to_string());
 
-        let status = SvnStatusKind::from_wc_item(&item);
+        // SVN reports property and tree conflicts independently of the text status.
+        let status = if props == "conflicted"
+            || extract_attribute(wc_opening_tag, "tree-conflicted").as_deref() == Some("true")
+        {
+            SvnStatusKind::Conflicted
+        } else {
+            SvnStatusKind::from_wc_item(&item)
+        };
         let should_keep = match status {
             SvnStatusKind::Ignored => options.include_ignored,
             SvnStatusKind::Unversioned => options.include_unversioned,
@@ -455,9 +477,14 @@ fn decode_xml_entities(value: &str) -> String {
 }
 
 fn discover_system_svn_binary() -> PathBuf {
+    let mut candidates = Vec::new();
+    if let Ok(executable) = env::current_exe() {
+        candidates.push(executable.with_file_name(SVN_BINARY_NAME));
+    }
+    candidates.extend(env_path_svn_candidates());
     discover_svn_binary_from_candidates(
         env::var_os("MACSVN_SVN_BINARY").map(PathBuf::from),
-        env_path_svn_candidates(),
+        candidates,
         common_svn_binary_candidates(),
     )
     .unwrap_or_else(|| PathBuf::from(SVN_BINARY_NAME))
@@ -479,6 +506,7 @@ fn env_path_svn_candidates() -> Vec<PathBuf> {
     env::var_os("PATH")
         .map(|path_var| {
             env::split_paths(&path_var)
+                .filter(|directory| directory.is_absolute())
                 .map(|directory| directory.join(SVN_BINARY_NAME))
                 .collect()
         })
@@ -489,12 +517,17 @@ fn common_svn_binary_candidates() -> Vec<PathBuf> {
     let mut candidates: Vec<PathBuf> = Vec::new();
 
     if let Some(developer_dir) = env::var_os("DEVELOPER_DIR") {
-        candidates.push(PathBuf::from(developer_dir).join("usr/bin").join(SVN_BINARY_NAME));
+        candidates.push(
+            PathBuf::from(developer_dir)
+                .join("usr/bin")
+                .join(SVN_BINARY_NAME),
+        );
     }
 
     candidates.extend([
         PathBuf::from("/opt/homebrew/bin/svn"),
         PathBuf::from("/usr/local/bin/svn"),
+        PathBuf::from("/opt/local/bin/svn"),
         PathBuf::from("/Applications/Xcode.app/Contents/Developer/usr/bin/svn"),
         PathBuf::from("/usr/bin/svn"),
     ]);
@@ -513,7 +546,17 @@ fn deduplicate_paths(paths: Vec<PathBuf>) -> Vec<PathBuf> {
 }
 
 fn is_usable_binary(path: &Path) -> bool {
-    path.is_file()
+    let Ok(metadata) = path.metadata() else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if metadata.permissions().mode() & 0o111 == 0 {
+            return false;
+        }
+    }
+    metadata.is_file()
 }
 
 #[cfg(test)]
@@ -579,9 +622,23 @@ mod tests {
     }
 
     #[test]
+    fn property_and_tree_conflicts_override_the_item_status() {
+        let xml = r#"<status><target path="/repo">
+            <entry path="file"><wc-status item="normal" props="conflicted"/></entry>
+            <entry path="dir"><wc-status item="deleted" props="none" tree-conflicted="true"/></entry>
+        </target></status>"#;
+        let entries = parse_status_xml(Path::new("/repo"), xml, &StatusOptions::default()).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].status, SvnStatusKind::Conflicted);
+        assert!(entries[0].props_modified);
+        assert_eq!(entries[1].status, SvnStatusKind::Conflicted);
+    }
+
+    #[test]
     fn keeps_ignored_items_when_requested() {
         let root = Path::new("/tmp/repo");
         let options = StatusOptions {
+            include_normal: false,
             include_ignored: true,
             include_unversioned: true,
             depth: StatusDepth::Infinity,
@@ -645,6 +702,7 @@ mod tests {
         };
         let backend = CommandLineSvnBackend::new(PathBuf::from("svn"), runner);
         let options = StatusOptions {
+            include_normal: true,
             include_ignored: true,
             include_unversioned: false,
             depth: StatusDepth::Files,
@@ -656,9 +714,11 @@ mod tests {
         let args = backend.runner.captured_args.borrow().clone();
         assert_eq!(args[0], "status");
         assert!(args.contains(&"--xml".to_string()));
+        assert!(args.contains(&"--verbose".to_string()));
         assert!(args.contains(&"--no-ignore".to_string()));
         assert!(args.contains(&"--depth".to_string()));
         assert!(args.contains(&"files".to_string()));
+        assert_eq!(&args[args.len() - 2..], ["--", "/tmp/repo"]);
     }
 
     #[test]
@@ -666,8 +726,8 @@ mod tests {
         let temp_dir = make_temp_dir("override");
         let override_binary = temp_dir.join("custom-svn");
         let path_binary = temp_dir.join("svn");
-        fs::write(&override_binary, "override").unwrap();
-        fs::write(&path_binary, "path").unwrap();
+        make_executable(&override_binary);
+        make_executable(&path_binary);
 
         let discovered = discover_svn_binary_from_candidates(
             Some(override_binary.clone()),
@@ -684,8 +744,8 @@ mod tests {
         let temp_dir = make_temp_dir("path");
         let path_binary = temp_dir.join("svn");
         let common_binary = temp_dir.join("common-svn");
-        fs::write(&path_binary, "path").unwrap();
-        fs::write(&common_binary, "common").unwrap();
+        make_executable(&path_binary);
+        make_executable(&common_binary);
 
         let discovered = discover_svn_binary_from_candidates(
             None,
@@ -695,6 +755,25 @@ mod tests {
 
         assert_eq!(discovered, Some(path_binary));
         fs::remove_dir_all(temp_dir).unwrap();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn skips_non_executable_files() {
+        let dir = make_temp_dir("permissions");
+        let file = dir.join("svn");
+        fs::write(&file, "not executable").unwrap();
+        assert!(!is_usable_binary(&file));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn make_executable(path: &Path) {
+        fs::write(path, "#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
     }
 
     fn make_temp_dir(label: &str) -> PathBuf {

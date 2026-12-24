@@ -1,10 +1,50 @@
 import CoreTypes
 import FinderSyncBridge
 import Foundation
-import XCTest
+import Testing
 
-final class FinderSyncBridgeTests: XCTestCase {
-    func testBadgeResolverReturnsDirectBadgeForDirtyFile() {
+struct FinderSyncBridgeTests {
+    @Test func testNewBadgeRequestKeepsCachedSiblingsInOpenFolder() {
+        let snapshot = BadgeSnapshot(rootPath: "/repo", generatedAt: Date(), entries: [
+            "/repo/正常.txt": .normal,
+            "/repo/改动.txt": .conflicted,
+            "/repo/new": .added,
+            "/repo/new/nested": .added,
+        ])
+        let index = FinderStatusIndex(snapshot: snapshot)
+        let folder = URL(fileURLWithPath: "/repo/new", isDirectory: true)
+        let targets = index.badgeTargets(requested: [folder], openFolders: ["/repo"])
+        #expect(targets.count == 3)
+        #expect(targets.contains(folder))
+        #expect(Set(targets.map(\.path)) == ["/repo/正常.txt", "/repo/改动.txt", "/repo/new"])
+    }
+
+    @Test func testFinderDistinguishesCleanUnversionedAndModifiedDescendants() {
+        let snapshot = BadgeSnapshot(rootPath: "/repo", generatedAt: Date(), entries: [
+            "/repo": .normal,
+            "/repo/资料": .normal,
+            "/repo/资料/已修改.txt": .modified,
+            "/repo/正常.txt": .normal,
+            "/repo/新文件.txt": .unversioned,
+            "/repo/ignored": .ignored,
+        ])
+        let index = FinderStatusIndex(snapshot: snapshot)
+        #expect(index.badge(for: "/repo") == .descendantDirty)
+        #expect(index.badge(for: "/repo/资料") == .descendantDirty)
+        #expect(index.badge(for: "/repo/正常.txt") == .normal)
+        #expect(index.badge(for: "/repo/新文件.txt") == .unversioned)
+        #expect(index.badge(for: "/repo/ignored") == nil)
+        #expect(index.badge(for: "/repo/unknown") == nil)
+
+        let actions = FinderContextMenuBuilder().actions(
+            for: ["/repo/新文件.txt"], index: index, language: .simplifiedChinese
+        )
+        #expect(actions.first { $0.command == .addSelected }?.isEnabled == true)
+        #expect(actions.first { $0.command == .commitSelected }?.isEnabled == false)
+        #expect(actions.first { $0.command == .diffSelected }?.isEnabled == false)
+    }
+
+    @Test func testBadgeResolverReturnsDirectBadgeForDirtyFile() {
         let snapshot = BadgeSnapshot(
             rootPath: "/repo",
             generatedAt: Date(timeIntervalSince1970: 1),
@@ -18,12 +58,12 @@ final class FinderSyncBridgeTests: XCTestCase {
             snapshot: snapshot
         )
 
-        XCTAssertEqual(assignments, [
+        #expect(assignments == [
             FinderBadgeAssignment(path: "/repo/README.md", kind: .modified),
         ])
     }
 
-    func testBadgeResolverPropagatesDirtyDescendantToVisibleDirectory() {
+    @Test func testBadgeResolverPropagatesDirtyDescendantToVisibleDirectory() {
         let snapshot = BadgeSnapshot(
             rootPath: "/repo",
             generatedAt: Date(timeIntervalSince1970: 1),
@@ -37,12 +77,12 @@ final class FinderSyncBridgeTests: XCTestCase {
             snapshot: snapshot
         )
 
-        XCTAssertEqual(assignments, [
+        #expect(assignments == [
             FinderBadgeAssignment(path: "/repo/Sources", kind: .descendantDirty),
         ])
     }
 
-    func testBadgeResolverMarksWorkingCopyRootWhenAnyEntryIsDirty() {
+    @Test func testBadgeResolverMarksWorkingCopyRootWhenAnyEntryIsDirty() {
         let snapshot = BadgeSnapshot(
             rootPath: "/repo",
             generatedAt: Date(timeIntervalSince1970: 1),
@@ -56,12 +96,12 @@ final class FinderSyncBridgeTests: XCTestCase {
             snapshot: snapshot
         )
 
-        XCTAssertEqual(assignments, [
+        #expect(assignments == [
             FinderBadgeAssignment(path: "/repo", kind: .descendantDirty),
         ])
     }
 
-    func testContextMenuBuilderIncludesCommitAndDiffForDirtySelection() {
+    @Test func testContextMenuBuilderIncludesCommitAndDiffForDirtySelection() {
         let snapshot = BadgeSnapshot(
             rootPath: "/repo",
             generatedAt: Date(timeIntervalSince1970: 1),
@@ -75,7 +115,7 @@ final class FinderSyncBridgeTests: XCTestCase {
             snapshot: snapshot
         )
 
-        XCTAssertEqual(actions.map(\.command), [
+        #expect(actions.map(\.command) == [
             .updateWorkingCopy,
             .commitSelected,
             .diffSelected,
@@ -84,20 +124,20 @@ final class FinderSyncBridgeTests: XCTestCase {
         ])
     }
 
-    func testContextMenuBuilderShowsDisabledCommitAndDiffForCleanSelection() {
+    @Test func testContextMenuBuilderShowsDisabledCommitAndDiffForCleanSelection() {
         let actions = FinderContextMenuBuilder().actions(
             for: ["/repo/Clean.txt"],
             snapshot: nil
         )
 
-        XCTAssertEqual(actions.map(\.command), [
+        #expect(actions.map(\.command) == [
             .updateWorkingCopy,
             .commitSelected,
             .diffSelected,
             .refreshNow,
             .openInWorkbench,
         ])
-        XCTAssertEqual(actions.map(\.isEnabled), [
+        #expect(actions.map(\.isEnabled) == [
             true,
             false,
             false,
@@ -106,7 +146,7 @@ final class FinderSyncBridgeTests: XCTestCase {
         ])
     }
 
-    func testContextMenuBuilderEnablesCommitForDirtyDescendantInsideSelectedFolder() {
+    @Test func testContextMenuBuilderEnablesCommitForDirtyDescendantInsideSelectedFolder() {
         let snapshot = BadgeSnapshot(
             rootPath: "/repo",
             generatedAt: Date(timeIntervalSince1970: 1),
@@ -120,7 +160,7 @@ final class FinderSyncBridgeTests: XCTestCase {
             snapshot: snapshot
         )
 
-        XCTAssertEqual(actions.map(\.isEnabled), [
+        #expect(actions.map(\.isEnabled) == [
             true,
             true,
             true,
@@ -129,7 +169,7 @@ final class FinderSyncBridgeTests: XCTestCase {
         ])
     }
 
-    func testContextMenuBuilderCanLocalizeChineseTitles() {
+    @Test func testContextMenuBuilderCanLocalizeChineseTitles() {
         let snapshot = BadgeSnapshot(
             rootPath: "/repo",
             generatedAt: Date(timeIntervalSince1970: 1),
@@ -144,16 +184,16 @@ final class FinderSyncBridgeTests: XCTestCase {
             language: .simplifiedChinese
         )
 
-        XCTAssertEqual(actions.map(\.title), [
+        #expect(actions.map(\.title) == [
             "拉取",
             "提交所选...",
             "比较所选",
             "刷新缓存状态",
-            "在 MacSVN 工作台中打开",
+            "在 MacTortoiseSVN 中打开",
         ])
     }
 
-    func testWorkbenchCommandNormalizesRootAndSelectedPaths() {
+    @Test func testWorkbenchCommandNormalizesRootAndSelectedPaths() {
         let command = MacSVNWorkbenchCommand(
             id: UUID(uuidString: "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE")!,
             issuedAt: Date(timeIntervalSince1970: 123),
@@ -165,8 +205,8 @@ final class FinderSyncBridgeTests: XCTestCase {
             ]
         )
 
-        XCTAssertEqual(command.rootPath, "/repo/project")
-        XCTAssertEqual(command.selectedPaths, [
+        #expect(command.rootPath == "/repo/project")
+        #expect(command.selectedPaths == [
             "/repo/project/src/main.swift",
         ])
     }

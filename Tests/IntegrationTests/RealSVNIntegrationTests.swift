@@ -1,14 +1,15 @@
 import CoreTypes
 import Foundation
 import StatusService
-import SVNCore
-import XCTest
+@testable import SVNCore
+import Testing
 
-final class RealSVNIntegrationTests: XCTestCase {
-    func testStatusServiceRefreshesRealWorkingCopy() async throws {
-        try requireSVNToolchain()
+private let tools = SVNToolchain()
+
+@Suite(.enabled(if: tools.svn != nil && tools.svnadmin != nil, "Requires svn and svnadmin"))
+struct RealSVNIntegrationTests {
+    @Test func testStatusServiceRefreshesRealWorkingCopy() async throws {
         let packageRoot = packageRootURL()
-        try buildRustBridgeBinary(packageRoot: packageRoot)
         let fixture = try LocalSVNFixture()
         defer { fixture.cleanup() }
 
@@ -25,7 +26,7 @@ final class RealSVNIntegrationTests: XCTestCase {
             maxIncrementalDirtyPaths: 8,
             bridgeConfiguration: RustBridgeConfiguration(
                 repositoryRoot: packageRoot.path,
-                preferBuiltBinary: true
+                preferBuiltBinary: false
             )
         )
         let host = try StatusServiceHost(
@@ -40,26 +41,34 @@ final class RealSVNIntegrationTests: XCTestCase {
         let snapshot = try await host.refresh(rootPath: fixture.workingCopyURL.path)
         let cachedSnapshot = try await host.snapshot(for: fixture.workingCopyURL.path)
 
-        XCTAssertEqual(snapshot.entries[modifiedPath], .modified)
-        XCTAssertNil(snapshot.entries[unversionedPath])
-        XCTAssertEqual(cachedSnapshot?.entries[modifiedPath], .modified)
+        #expect(snapshot.entries[modifiedPath] == .modified)
+        #expect(snapshot.entries[unversionedPath] == .unversioned)
+        #expect(snapshot.entries[fixture.workingCopyURL.path] == .normal)
+        #expect(cachedSnapshot?.entries[modifiedPath] == .modified)
     }
 
-    func testRustBridgeCanAddAndCommitInRealWorkingCopy() async throws {
-        try requireSVNToolchain()
+    @Test func testRustBridgeCanAddAndCommitInRealWorkingCopy() async throws {
         let packageRoot = packageRootURL()
-        try buildRustBridgeBinary(packageRoot: packageRoot)
         let fixture = try LocalSVNFixture()
         defer { fixture.cleanup() }
+
+        let workspace = SubversionWorkspaceOperator()
+        let secondCopy = fixture.rootURL.appending(path: "第二个 工作副本")
+        let checkout = try await workspace.checkout(
+            repositoryURL: fixture.repositoryURL.absoluteString,
+            destinationPath: secondCopy.path,
+            context: .foreground
+        )
+        #expect(checkout.revision == 1)
 
         let client = RustCommandBridgeSVNClient(
             bridgeConfiguration: RustBridgeConfiguration(
                 repositoryRoot: packageRoot.path,
-                preferBuiltBinary: true
+                preferBuiltBinary: false
             )
         )
 
-        let newFile = fixture.workingCopyURL.appending(path: "tracked.txt")
+        let newFile = fixture.workingCopyURL.appending(path: "新增 文件.txt")
         let newFilePath = newFile.standardizedFileURL.path
         try "tracked\n".write(to: newFile, atomically: true, encoding: .utf8)
 
@@ -68,7 +77,7 @@ final class RealSVNIntegrationTests: XCTestCase {
             options: .commitSheet,
             context: .foreground
         )
-        XCTAssertEqual(status(for: newFilePath, in: beforeAdd), .unversioned)
+        #expect(status(for: newFilePath, in: beforeAdd) == .unversioned)
 
         try await client.add(
             paths: [newFilePath],
@@ -82,34 +91,38 @@ final class RealSVNIntegrationTests: XCTestCase {
             options: .commitSheet,
             context: .foreground
         )
-        XCTAssertEqual(status(for: newFilePath, in: afterAdd), .added)
+        #expect(status(for: newFilePath, in: afterAdd) == .added)
 
         let revision = try await client.commit(
             candidates: [
                 CommitCandidate(path: newFilePath, status: .added, isExplicitlySelected: true),
             ],
-            message: "Add tracked file",
+            message: "添加文件",
             context: .foreground
         )
-        XCTAssertGreaterThanOrEqual(revision, 2)
+        #expect(revision >= 2)
 
         let afterCommit = try await client.status(
             at: fixture.workingCopyURL.path,
             options: .commitSheet,
             context: .foreground
         )
-        XCTAssertNil(afterCommit.first(where: { normalizedPath(for: $0.path) == newFilePath && $0.isDirty }))
+        #expect(afterCommit.first(where: { normalizedPath(for: $0.path) == newFilePath && $0.isDirty }) == nil)
+
+        let update = try await workspace.update(rootPath: secondCopy.path, context: .foreground)
+        #expect(update.resultingRevision == revision)
+        let updatedFile = secondCopy.appending(path: newFile.lastPathComponent)
+        #expect(try String(contentsOf: updatedFile, encoding: .utf8) == "tracked\n")
     }
 
-    func testRepositoryInspectorAndDiffInspectorSupportHistoryPreviewAndBaseExport() async throws {
-        try requireSVNToolchain()
+    @Test func testRepositoryInspectorAndDiffInspectorSupportHistoryPreviewAndBaseExport() async throws {
         let fixture = try LocalSVNFixture()
         defer { fixture.cleanup() }
 
         let readmeURL = fixture.workingCopyURL.appending(path: "README.md")
         try "updated line\n".appendLine(to: readmeURL)
-        _ = try runTool(
-            "svn",
+        try runTool(
+            tools.svn,
             ["commit", fixture.workingCopyURL.path, "-m", "Update README"]
         )
 
@@ -121,24 +134,21 @@ final class RealSVNIntegrationTests: XCTestCase {
             limit: 2,
             context: .foreground
         )
-        guard let latestRevision = history.first?.revision else {
-            XCTFail("Expected at least one history entry.")
-            return
-        }
-        XCTAssertEqual(latestRevision, 2)
+        let latestRevision = try #require(history.first?.revision)
+        #expect(latestRevision == 2)
 
         let revisionDiff = try await diffInspector.revisionDiff(
             at: fixture.workingCopyURL.path,
             revision: latestRevision,
             context: .foreground
         )
-        XCTAssertTrue(revisionDiff.rawText.contains("updated line"))
+        #expect(revisionDiff.rawText.contains("updated line"))
 
         let preview = try await repositoryInspector.fileContents(
             url: fixture.repositoryURL.absoluteURL.absoluteString + "/README.md",
             context: .foreground
         )
-        XCTAssertEqual(preview.text, "initial\nupdated line\n")
+        #expect(preview.text == "initial\nupdated line\n")
 
         let exportURL = fixture.rootURL.appending(path: "base-export")
         try await repositoryInspector.exportWorkingCopyBase(
@@ -146,7 +156,7 @@ final class RealSVNIntegrationTests: XCTestCase {
             to: exportURL.path,
             context: .foreground
         )
-        XCTAssertTrue(FileManager.default.fileExists(atPath: exportURL.appending(path: "README.md").path))
+        #expect(FileManager.default.fileExists(atPath: exportURL.appending(path: "README.md").path))
     }
 }
 
@@ -170,7 +180,7 @@ private struct LocalSVNFixture {
             .appending(path: UUID().uuidString)
         let repositoryURL = baseURL.appending(path: "repo")
         let importURL = baseURL.appending(path: "import")
-        let workingCopyURL = baseURL.appending(path: "wc")
+        let workingCopyURL = baseURL.appending(path: "工作 副本")
         let databaseURL = baseURL.appending(path: "status-cache.sqlite3")
 
         try FileManager.default.createDirectory(at: importURL, withIntermediateDirectories: true)
@@ -180,14 +190,14 @@ private struct LocalSVNFixture {
             encoding: .utf8
         )
 
-        try runTool("svnadmin", ["create", repositoryURL.path])
+        try runTool(tools.svnadmin, ["create", repositoryURL.path])
         let repositoryFileURL = repositoryURL.absoluteURL.absoluteString
         try runTool(
-            "svn",
+            tools.svn,
             ["import", importURL.path, repositoryFileURL, "-m", "Initial import"]
         )
         try runTool(
-            "svn",
+            tools.svn,
             ["checkout", repositoryFileURL, workingCopyURL.path]
         )
 
@@ -202,28 +212,6 @@ private struct LocalSVNFixture {
     }
 }
 
-private func requireSVNToolchain() throws {
-    guard commandExists("svn"), commandExists("svnadmin") else {
-        throw XCTSkip("svn and svnadmin are required for integration tests.")
-    }
-}
-
-private func commandExists(_ command: String) -> Bool {
-    let process = Process()
-    process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-    process.arguments = [command, "--version", "--quiet"]
-    let output = Pipe()
-    process.standardOutput = output
-    process.standardError = Pipe()
-    do {
-        try process.run()
-        process.waitUntilExit()
-        return process.terminationStatus == 0
-    } catch {
-        return false
-    }
-}
-
 private func packageRootURL() -> URL {
     URL(fileURLWithPath: #filePath)
         .deletingLastPathComponent()
@@ -231,40 +219,17 @@ private func packageRootURL() -> URL {
         .deletingLastPathComponent()
 }
 
-private func buildRustBridgeBinary(packageRoot: URL) throws {
-    try runTool(
-        "/opt/homebrew/bin/cargo",
-        ["build", "-q", "-p", "mtsvn-rs"],
-        currentDirectoryURL: packageRoot.appending(path: "rust")
-    )
-}
-
-@discardableResult
-private func runTool(
-    _ executable: String,
-    _ arguments: [String],
-    currentDirectoryURL: URL? = nil
-) throws -> String {
+private func runTool(_ tool: String?, _ arguments: [String]) throws {
+    let executable = try #require(tool)
     let process = Process()
-    if executable.hasPrefix("/") {
-        process.executableURL = URL(fileURLWithPath: executable)
-        process.arguments = arguments
-    } else {
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-        process.arguments = [executable] + arguments
-    }
-    process.currentDirectoryURL = currentDirectoryURL
-
-    let stdout = Pipe()
+    process.executableURL = URL(fileURLWithPath: executable)
+    process.arguments = arguments
+    process.standardOutput = FileHandle.nullDevice
     let stderr = Pipe()
-    process.standardOutput = stdout
     process.standardError = stderr
-
     try process.run()
-    process.waitUntilExit()
-
-    let output = String(decoding: stdout.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
     let errorOutput = String(decoding: stderr.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+    process.waitUntilExit()
 
     guard process.terminationStatus == 0 else {
         throw NSError(
@@ -276,8 +241,6 @@ private func runTool(
             ]
         )
     }
-
-    return output
 }
 
 private extension String {

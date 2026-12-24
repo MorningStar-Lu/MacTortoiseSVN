@@ -1,3 +1,4 @@
+import CoreTypes
 import Foundation
 
 struct WorkspaceBookmark: Codable, Identifiable, Hashable {
@@ -19,24 +20,7 @@ struct WorkspaceBookmark: Codable, Identifiable, Hashable {
 }
 
 final class WorkspaceBookmarkStore {
-    private let storageURL: URL
-
-    init() {
-        let fileManager = FileManager.default
-        let baseDirectory: URL
-        if let appGroupURL = fileManager.containerURL(
-            forSecurityApplicationGroupIdentifier: "group.com.morningstar.MacTortoiseSVN"
-        ) {
-            baseDirectory = appGroupURL
-        } else {
-            baseDirectory = fileManager.homeDirectoryForCurrentUser
-                .appending(path: "Library")
-                .appending(path: "Application Support")
-        }
-        storageURL = baseDirectory
-            .appending(path: "MacTortoiseSVN")
-            .appending(path: "workspace-bookmarks.json")
-    }
+    private let storageURL = MacSVNStorage.applicationDirectory.appending(path: "workspace-bookmarks.json")
 
     func load() -> [WorkspaceBookmark] {
         guard

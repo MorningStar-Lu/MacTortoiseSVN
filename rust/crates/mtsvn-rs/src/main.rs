@@ -71,10 +71,14 @@ fn main() -> Result<(), Box<dyn Error>> {
             eprintln!("Usage:");
             eprintln!("  mtsvn-rs status <working-copy-root>");
             eprintln!("  mtsvn-rs refresh <working-copy-root>");
-            eprintln!("  mtsvn-rs bridge-status <working-copy-root> [--include-ignored] [--exclude-unversioned] [--depth VALUE]");
+            eprintln!("  mtsvn-rs bridge-status <working-copy-root> [--include-normal] [--include-ignored] [--exclude-unversioned] [--depth VALUE]");
             eprintln!("  mtsvn-rs bridge-snapshot <working-copy-root> [--include-ignored] [--exclude-unversioned] [--depth VALUE]");
-            eprintln!("  mtsvn-rs bridge-add --path <path> [--path <path> ...] [--depth VALUE] [--force]");
-            eprintln!("  mtsvn-rs bridge-commit --path <path> [--path <path> ...] --message <message>");
+            eprintln!(
+                "  mtsvn-rs bridge-add --path <path> [--path <path> ...] [--depth VALUE] [--force]"
+            );
+            eprintln!(
+                "  mtsvn-rs bridge-commit --path <path> [--path <path> ...] --message <message>"
+            );
             Ok(())
         }
     }
@@ -93,6 +97,9 @@ impl StatusRequest {
 
         while let Some(argument) = iter.next() {
             match argument.as_str() {
+                "--include-normal" => {
+                    options.include_normal = true;
+                }
                 "--include-ignored" => {
                     options.include_ignored = true;
                 }
@@ -172,7 +179,11 @@ impl PathsRequest {
             return Err("at least one --path is required".into());
         }
 
-        Ok(Self { paths, depth, force })
+        Ok(Self {
+            paths,
+            depth,
+            force,
+        })
     }
 }
 
@@ -262,20 +273,14 @@ fn serialize_snapshot_response(snapshot: &status_engine::BadgeSnapshot) -> Strin
 }
 
 fn serialize_add_response(paths: &[PathBuf]) -> String {
-    format!(
-        "{{\"kind\":\"add\",\"path_count\":{}}}",
-        paths.len()
-    )
+    format!("{{\"kind\":\"add\",\"path_count\":{}}}", paths.len())
 }
 
 fn serialize_commit_response(revision: Option<i64>) -> String {
     let revision_text = revision
         .map(|value| value.to_string())
         .unwrap_or_else(|| "null".to_string());
-    format!(
-        "{{\"kind\":\"commit\",\"revision\":{}}}",
-        revision_text
-    )
+    format!("{{\"kind\":\"commit\",\"revision\":{}}}", revision_text)
 }
 
 fn escape_json(value: &str) -> String {

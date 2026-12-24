@@ -1,31 +1,6 @@
 import CoreTypes
 import Foundation
 
-let macSVNPreferredExecutableSearchPaths = [
-    "/opt/homebrew/bin",
-    "/usr/local/bin",
-    "/Applications/Xcode.app/Contents/Developer/usr/bin",
-    "/usr/bin",
-    "/bin",
-    "/usr/sbin",
-    "/sbin",
-]
-
-func macSVNExtendedExecutablePath(currentPath: String?) -> String {
-    let existingPaths = currentPath?
-        .split(separator: ":")
-        .map(String.init) ?? []
-    var mergedPaths: [String] = []
-
-    for path in macSVNPreferredExecutableSearchPaths + existingPaths where !path.isEmpty {
-        if !mergedPaths.contains(path) {
-            mergedPaths.append(path)
-        }
-    }
-
-    return mergedPaths.joined(separator: ":")
-}
-
 public struct RustBridgeConfiguration: Sendable, Hashable, Codable {
     public var repositoryRoot: String
     public var cargoExecutable: String
@@ -35,7 +10,7 @@ public struct RustBridgeConfiguration: Sendable, Hashable, Codable {
 
     public init(
         repositoryRoot: String,
-        cargoExecutable: String = "/opt/homebrew/bin/cargo",
+        cargoExecutable: String = "cargo",
         rustWorkspaceRelativePath: String = "rust",
         rustBinaryRelativePath: String = "rust/target/debug/mtsvn-rs",
         preferBuiltBinary: Bool = true
@@ -85,108 +60,25 @@ struct RustBridgeInvocationResult: Sendable, Hashable {
     var exitCode: Int32
 }
 
-struct SubversionCLICommandRunner: SubversionCommandRunning {
-    func run(_ request: SubversionCLIInvocationRequest) async throws -> SubversionCLIInvocationResult {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-        process.arguments = ["svn"] + request.arguments
-
-        var environment = ProcessInfo.processInfo.environment
-        environment["PATH"] = macSVNExtendedExecutablePath(currentPath: environment["PATH"])
-        process.environment = environment
-
-        if let workingDirectory = request.workingDirectory {
-            process.currentDirectoryURL = URL(fileURLWithPath: workingDirectory)
-        }
-
-        let stdoutPipe = Pipe()
-        let stderrPipe = Pipe()
-        process.standardOutput = stdoutPipe
-        process.standardError = stderrPipe
-
-        let exitObserver = SVNProcessExitStatusObserver()
-        exitObserver.install(on: process)
-
-        try process.run()
-        async let stdoutData = readDataToEnd(from: stdoutPipe.fileHandleForReading)
-        async let stderrData = readDataToEnd(from: stderrPipe.fileHandleForReading)
-        async let exitCode = exitObserver.waitForExit()
-        let resolvedStdoutData = await stdoutData
-        let resolvedStderrData = await stderrData
-        process.terminationHandler = nil
-
-        return SubversionCLIInvocationResult(
-            stdout: String(decoding: resolvedStdoutData, as: UTF8.self),
-            stderr: String(decoding: resolvedStderrData, as: UTF8.self),
-            exitCode: await exitCode,
-            stdoutData: resolvedStdoutData,
-            stderrData: resolvedStderrData
-        )
-    }
-
-    private func readDataToEnd(from handle: FileHandle) async -> Data {
-        await withCheckedContinuation { continuation in
-            DispatchQueue.global(qos: .utility).async {
-                let data = handle.readDataToEndOfFile()
-                try? handle.close()
-                continuation.resume(returning: data)
-            }
-        }
-    }
-}
-
 protocol RustBridgeCommandRunning: Sendable {
     func run(_ request: RustBridgeInvocationRequest) async throws -> RustBridgeInvocationResult
 }
 
 struct ProcessRustBridgeRunner: RustBridgeCommandRunning {
     func run(_ request: RustBridgeInvocationRequest) async throws -> RustBridgeInvocationResult {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: request.executablePath)
-        process.arguments = request.arguments
-        var environment = ProcessInfo.processInfo.environment
-        environment["PATH"] = macSVNExtendedExecutablePath(currentPath: environment["PATH"])
-        process.environment = environment
-
-        if let workingDirectory = request.workingDirectory {
-            process.currentDirectoryURL = URL(fileURLWithPath: workingDirectory)
-        }
-
-        let stdoutPipe = Pipe()
-        let stderrPipe = Pipe()
-        process.standardOutput = stdoutPipe
-        process.standardError = stderrPipe
-
-        let exitObserver = SVNProcessExitStatusObserver()
-        exitObserver.install(on: process)
-
-        try process.run()
-        async let stdoutData = readDataToEnd(
-            from: stdoutPipe.fileHandleForReading
-        )
-        async let stderrData = readDataToEnd(
-            from: stderrPipe.fileHandleForReading
-        )
-        async let exitCode = exitObserver.waitForExit()
-        defer {
-            process.terminationHandler = nil
-        }
-
-        return RustBridgeInvocationResult(
-            stdout: String(decoding: await stdoutData, as: UTF8.self),
-            stderr: String(decoding: await stderrData, as: UTF8.self),
-            exitCode: await exitCode
-        )
-    }
-
-    private func readDataToEnd(from handle: FileHandle) async -> Data {
-        await withCheckedContinuation { continuation in
-            DispatchQueue.global(qos: .utility).async {
-                let data = handle.readDataToEndOfFile()
-                try? handle.close()
-                continuation.resume(returning: data)
+        var executable = request.executablePath
+        if executable == "cargo" {
+            guard let cargo = SVNToolchain().cargo else {
+                throw RustBridgeError.unsupportedOperation("Cargo not found. Install Rust or add Cargo to PATH.")
             }
+            executable = cargo
         }
+        let result = try await SVNProcess.run(
+            bridgeExecutable: executable,
+            arguments: request.arguments,
+            workingDirectory: request.workingDirectory
+        )
+        return RustBridgeInvocationResult(stdout: result.stdout, stderr: result.stderr, exitCode: result.exitCode)
     }
 }
 
@@ -262,7 +154,7 @@ public actor RustCommandBridgeSVNClient: SVNClient {
         self.configuration = configuration
         self.bridgeConfiguration = bridgeConfiguration
         self.rustBridgeRunner = ProcessRustBridgeRunner()
-        self.subversionCLIRunner = SubversionCLICommandRunner()
+        self.subversionCLIRunner = ProcessSubversionRunner()
     }
 
     init(
@@ -285,7 +177,7 @@ public actor RustCommandBridgeSVNClient: SVNClient {
         self.configuration = configuration
         self.bridgeConfiguration = bridgeConfiguration
         self.rustBridgeRunner = runner
-        self.subversionCLIRunner = SubversionCLICommandRunner()
+        self.subversionCLIRunner = ProcessSubversionRunner()
     }
 
     public func status(
@@ -459,11 +351,14 @@ public actor RustCommandBridgeSVNClient: SVNClient {
 
 private extension StatusQueryOptions {
     var prefersSnapshotBridge: Bool {
-        recursive && !includeIgnored && !includeUnversioned
+        recursive && !includeIgnored && !includeUnversioned && includeNormal != true
     }
 
     var bridgeArguments: [String] {
         var arguments: [String] = []
+        if includeNormal == true {
+            arguments.append("--include-normal")
+        }
         arguments.append(includeIgnored ? "--include-ignored" : "--exclude-ignored")
         arguments.append(includeUnversioned ? "--include-unversioned" : "--exclude-unversioned")
         arguments.append("--depth")

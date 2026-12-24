@@ -1,8 +1,49 @@
 @testable import SVNCore
-import XCTest
+import Testing
 
-final class SubversionWorkspaceOperatorTests: XCTestCase {
-    func testUpdateParsesChangedPathsRevisionAndConflictFlag() async throws {
+struct SubversionWorkspaceOperatorTests {
+    @Test func testUpdateReportsTLSErrorWithOnlyServerAndPort() async throws {
+        let stderr = """
+        svn: E170013: Unable to connect to a repository at URL 'https://user@example.test:9000/svn/project'
+        svn: E120171: Error running context: An error occurred during SSL communication
+        """
+        let runner = RecordingSubversionRunner(results: [
+            SubversionCLIInvocationResult(stdout: "", stderr: stderr, exitCode: 1),
+        ])
+        do {
+            _ = try await SubversionWorkspaceOperator(runner: runner).update(rootPath: "/repo", context: .foreground)
+            Issue.record("The failed update was reported as successful")
+        } catch {
+            let failure = try #require(SVNConnectionFailure(error: error))
+            #expect(failure.reason == .tls)
+            #expect(failure.endpoint == "example.test:9000")
+        }
+    }
+
+    @Test func testTLSFailureChecksStderrAndAllowsMissingURL() throws {
+        let connectionError = SubversionRepositoryInspectorError.commandFailed(
+            arguments: ["log"], exitCode: 1, stderr: "svn: E170013: Unable to connect to a repository"
+        )
+        #expect(SVNConnectionFailure(error: connectionError) == nil)
+        let bridgeError = RustBridgeError.commandFailed(
+            executablePath: "mtsvn-rs", arguments: ["bridge-commit"], exitCode: 1,
+            stderr: "svn: E120171: Error running context: An error occurred during SSL communication"
+        )
+        let failure = try #require(SVNConnectionFailure(error: bridgeError))
+        #expect(failure.endpoint == nil)
+    }
+
+    @Test func testCertificateAndAuthenticationFailuresHaveDistinctCauses() throws {
+        let server = "svn: E170013: Unable to connect to a repository at URL 'https://someone@example.test/project'\n"
+        let certificate = try #require(SVNConnectionFailure(stderr: server + "svn: E230001: SSL certificate verification failed"))
+        #expect(certificate.reason == .certificate)
+        #expect(certificate.endpoint == "example.test")
+        let authentication = try #require(SVNConnectionFailure(stderr: server + "svn: E215004: No more credentials"))
+        #expect(authentication.reason == .authentication)
+        #expect(authentication.endpoint == "example.test")
+    }
+
+    @Test func testUpdateParsesChangedPathsRevisionAndConflictFlag() async throws {
         let output = """
         Updating '/repo':
         U    /repo/README.md
@@ -22,18 +63,18 @@ final class SubversionWorkspaceOperatorTests: XCTestCase {
         )
         let requests = await runner.requests()
 
-        XCTAssertEqual(result.rootPath, "/repo")
-        XCTAssertEqual(result.updatedPaths, ["/repo/README.md", "/repo/Docs/Guide.md"])
-        XCTAssertEqual(result.resultingRevision, 42)
-        XCTAssertTrue(result.hasConflicts)
-        XCTAssertEqual(requests.count, 1)
-        XCTAssertEqual(
-            requests[0].arguments,
+        #expect(result.rootPath == "/repo")
+        #expect(result.updatedPaths == ["/repo/README.md", "/repo/Docs/Guide.md"])
+        #expect(result.resultingRevision == 42)
+        #expect(result.hasConflicts)
+        #expect(requests.count == 1)
+        #expect(
+            requests[0].arguments ==
             ["update", "--depth", "infinity", "--accept", "postpone", "--", "/repo"]
         )
     }
 
-    func testRevertParsesRevertedPaths() async throws {
+    @Test func testRevertParsesRevertedPaths() async throws {
         let output = """
         Reverted '/repo/README.md'
         Reverted '/repo/Docs/Guide.md'
@@ -51,17 +92,17 @@ final class SubversionWorkspaceOperatorTests: XCTestCase {
         )
         let requests = await runner.requests()
 
-        XCTAssertEqual(result.requestedPaths, ["/repo/Docs/Guide.md", "/repo/README.md"])
-        XCTAssertEqual(result.revertedPaths, ["/repo/README.md", "/repo/Docs/Guide.md"])
-        XCTAssertFalse(result.removeAdded)
-        XCTAssertEqual(requests.count, 1)
-        XCTAssertEqual(
-            requests[0].arguments,
+        #expect(result.requestedPaths == ["/repo/Docs/Guide.md", "/repo/README.md"])
+        #expect(result.revertedPaths == ["/repo/README.md", "/repo/Docs/Guide.md"])
+        #expect(!result.removeAdded)
+        #expect(requests.count == 1)
+        #expect(
+            requests[0].arguments ==
             ["revert", "--depth", "infinity", "--", "/repo/Docs/Guide.md", "/repo/README.md"]
         )
     }
 
-    func testCleanupUsesCleanupCommand() async throws {
+    @Test func testCleanupUsesCleanupCommand() async throws {
         let runner = RecordingSubversionRunner(
             results: [
                 SubversionCLIInvocationResult(stdout: "", stderr: "", exitCode: 0),
@@ -75,12 +116,12 @@ final class SubversionWorkspaceOperatorTests: XCTestCase {
         )
         let requests = await runner.requests()
 
-        XCTAssertEqual(result.rootPath, "/repo")
-        XCTAssertEqual(requests.count, 1)
-        XCTAssertEqual(requests[0].arguments, ["cleanup", "--", "/repo"])
+        #expect(result.rootPath == "/repo")
+        #expect(requests.count == 1)
+        #expect(requests[0].arguments == ["cleanup", "--", "/repo"])
     }
 
-    func testResolveParsesResolvedPathsAndAcceptStrategy() async throws {
+    @Test func testResolveParsesResolvedPathsAndAcceptStrategy() async throws {
         let output = """
         Merge conflicts in '/repo/README.md' marked as resolved.
         Tree conflicts in '/repo/Docs' marked as resolved.
@@ -98,17 +139,17 @@ final class SubversionWorkspaceOperatorTests: XCTestCase {
         )
         let requests = await runner.requests()
 
-        XCTAssertEqual(result.requestedPaths, ["/repo/Docs", "/repo/README.md"])
-        XCTAssertEqual(result.resolvedPaths, ["/repo/README.md", "/repo/Docs"])
-        XCTAssertEqual(result.acceptStrategy, "working")
-        XCTAssertEqual(requests.count, 1)
-        XCTAssertEqual(
-            requests[0].arguments,
+        #expect(result.requestedPaths == ["/repo/Docs", "/repo/README.md"])
+        #expect(result.resolvedPaths == ["/repo/README.md", "/repo/Docs"])
+        #expect(result.acceptStrategy == "working")
+        #expect(requests.count == 1)
+        #expect(
+            requests[0].arguments ==
             ["resolve", "--accept", "working", "--depth", "infinity", "--", "/repo/Docs", "/repo/README.md"]
         )
     }
 
-    func testCheckoutUsesCheckoutCommandAndParsesRevision() async throws {
+    @Test func testCheckoutUsesCheckoutCommandAndParsesRevision() async throws {
         let runner = RecordingSubversionRunner(
             results: [
                 SubversionCLIInvocationResult(
@@ -127,14 +168,14 @@ final class SubversionWorkspaceOperatorTests: XCTestCase {
         )
         let requests = await runner.requests()
 
-        XCTAssertEqual(result.revision, 12)
-        XCTAssertEqual(
-            requests[0].arguments,
+        #expect(result.revision == 12)
+        #expect(
+            requests[0].arguments ==
             ["checkout", "--depth", "infinity", "--", "https://svn.example.com/project/trunk", "/work/project"]
         )
     }
 
-    func testImportUsesImportCommandAndParsesCommittedRevision() async throws {
+    @Test func testImportUsesImportCommandAndParsesCommittedRevision() async throws {
         let runner = RecordingSubversionRunner(
             results: [
                 SubversionCLIInvocationResult(
@@ -154,14 +195,14 @@ final class SubversionWorkspaceOperatorTests: XCTestCase {
         )
         let requests = await runner.requests()
 
-        XCTAssertEqual(result.revision, 13)
-        XCTAssertEqual(
-            requests[0].arguments,
+        #expect(result.revision == 13)
+        #expect(
+            requests[0].arguments ==
             ["import", "-m", "Initial import", "--", "/work/import", "https://svn.example.com/project/trunk"]
         )
     }
 
-    func testExportUsesExportCommand() async throws {
+    @Test func testExportUsesExportCommand() async throws {
         let runner = RecordingSubversionRunner(
             results: [
                 SubversionCLIInvocationResult(stdout: "", stderr: "", exitCode: 0),
@@ -176,13 +217,13 @@ final class SubversionWorkspaceOperatorTests: XCTestCase {
         )
         let requests = await runner.requests()
 
-        XCTAssertEqual(
-            requests[0].arguments,
+        #expect(
+            requests[0].arguments ==
             ["export", "--force", "--", "/work/project", "/tmp/project-export"]
         )
     }
 
-    func testSwitchAndRelocateUseExpectedCommands() async throws {
+    @Test func testSwitchAndRelocateUseExpectedCommands() async throws {
         let runner = RecordingSubversionRunner(
             results: [
                 SubversionCLIInvocationResult(stdout: "At revision 21.\n", stderr: "", exitCode: 0),
@@ -204,13 +245,13 @@ final class SubversionWorkspaceOperatorTests: XCTestCase {
         )
         let requests = await runner.requests()
 
-        XCTAssertEqual(switchResult.revision, 21)
-        XCTAssertEqual(
-            requests[0].arguments,
+        #expect(switchResult.revision == 21)
+        #expect(
+            requests[0].arguments ==
             ["switch", "--depth", "infinity", "--", "https://svn.example.com/project/branches/release", "/work/project"]
         )
-        XCTAssertEqual(
-            requests[1].arguments,
+        #expect(
+            requests[1].arguments ==
             ["relocate", "--", "https://old.example.com/svn", "https://new.example.com/svn", "/work/project"]
         )
     }

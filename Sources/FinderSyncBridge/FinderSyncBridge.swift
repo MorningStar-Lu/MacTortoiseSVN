@@ -29,14 +29,19 @@ public enum MacSVNLanguage: String, Sendable, Hashable, Codable, CaseIterable, I
 }
 
 public struct MacSVNLanguageStore: Sendable {
-    public static let appGroupSuiteName = "group.com.morningstar.MacTortoiseSVN"
+    public static let appGroupSuiteName = MacSVNStorage.groupIdentifier
+
+    static var groupDefaults: UserDefaults? {
+        guard MacSVNStorage.groupContainer != nil else { return nil }
+        return UserDefaults(suiteName: appGroupSuiteName)
+    }
     public static let userDefaultsKey = "MacSVNPreferredLanguage"
 
     public init() {
     }
 
     public func loadLanguage() -> MacSVNLanguage {
-        let sharedDefaults = UserDefaults(suiteName: Self.appGroupSuiteName)
+        let sharedDefaults = Self.groupDefaults
         let rawValue = sharedDefaults?.string(forKey: Self.userDefaultsKey)
             ?? UserDefaults.standard.string(forKey: Self.userDefaultsKey)
 
@@ -59,7 +64,7 @@ public struct MacSVNLanguageStore: Sendable {
     public func saveLanguage(_ language: MacSVNLanguage) {
         UserDefaults.standard.set(language.rawValue, forKey: Self.userDefaultsKey)
 
-        if let sharedDefaults = UserDefaults(suiteName: Self.appGroupSuiteName) {
+        if let sharedDefaults = Self.groupDefaults {
             sharedDefaults.set(language.rawValue, forKey: Self.userDefaultsKey)
         }
 
@@ -101,37 +106,24 @@ public struct MacSVNMonitoredRootsStore: Sendable {
     }
 
     public func loadRoots() -> [String] {
-        if
-            let sharedDefaults = UserDefaults(suiteName: MacSVNLanguageStore.appGroupSuiteName),
-            let paths = sharedDefaults.array(forKey: Self.userDefaultsKey) as? [String],
-            !paths.isEmpty
-        {
-            return Array(Set(paths.map(standardizedPath))).sorted()
-        }
-
         for storageURL in storageURLs {
-            guard
-                let data = try? Data(contentsOf: storageURL),
-                let paths = try? JSONDecoder().decode([String].self, from: data),
-                !paths.isEmpty
-            else {
-                continue
+            if let data = try? Data(contentsOf: storageURL),
+               let paths = try? JSONDecoder().decode([String].self, from: data) {
+                return Array(Set(paths.map(standardizedPath))).sorted()
             }
-
-            return Array(Set(paths.map(standardizedPath))).sorted()
         }
-
-        return []
+        let paths = MacSVNLanguageStore.groupDefaults?.stringArray(forKey: Self.userDefaultsKey) ?? []
+        return Array(Set(paths.map(standardizedPath))).sorted()
     }
 
     public func saveRoots(_ roots: [String]) {
         let normalizedRoots = Array(Set(roots.map(standardizedPath))).sorted()
-        let sharedDefaults = UserDefaults(suiteName: MacSVNLanguageStore.appGroupSuiteName)
+        let sharedDefaults = MacSVNLanguageStore.groupDefaults
         sharedDefaults?.set(normalizedRoots, forKey: Self.userDefaultsKey)
         let data = try? JSONEncoder().encode(normalizedRoots)
 
         if let data {
-            for storageURL in storageURLs {
+            if let storageURL = storageURLs.first {
                 do {
                     try FileManager.default.createDirectory(
                         at: storageURL.deletingLastPathComponent(),
@@ -140,7 +132,7 @@ public struct MacSVNMonitoredRootsStore: Sendable {
                     )
                     try data.write(to: storageURL, options: .atomic)
                 } catch {
-                    continue
+                    return
                 }
             }
         }
@@ -159,14 +151,17 @@ public struct MacSVNMonitoredRootsStore: Sendable {
             .max(by: { $0.count < $1.count })
     }
 
-    private var storageURL: URL? {
-        macSVNSharedAppSupportDirectory()?
-            .appending(path: "monitored-roots.json")
-    }
-
     private var storageURLs: [URL] {
-        macSVNSharedAppSupportDirectories()
-            .map { $0.appending(path: "monitored-roots.json") }
+        var directories = [MacSVNStorage.finderDirectory]
+        if !isRunningInsideExtension() {
+            let support = userApplicationSupportDirectory()
+            directories.append(support.appending(path: "MacTortoiseSVN"))
+            directories.append(support.appending(path: "MacSVNWorkbench"))
+        }
+        if let group = MacSVNStorage.groupContainer {
+            directories.append(group.appending(path: "MacSVNWorkbench"))
+        }
+        return directories.map { $0.appending(path: "monitored-roots.json") }
     }
 }
 
@@ -202,36 +197,11 @@ public struct MacSVNWorkbenchCommandStore: Sendable {
     }
 
     public func loadCommand() -> MacSVNWorkbenchCommand? {
-        if
-            let sharedDefaults = UserDefaults(suiteName: MacSVNLanguageStore.appGroupSuiteName),
-            let data = sharedDefaults.data(forKey: Self.userDefaultsKey),
-            let command = try? JSONDecoder().decode(MacSVNWorkbenchCommand.self, from: data)
-        {
-            return command
-        }
-
-        guard
-            let storageURL,
-            let data = try? Data(contentsOf: storageURL),
-            let command = try? JSONDecoder().decode(MacSVNWorkbenchCommand.self, from: data)
-        else {
-            return nil
-        }
-
-        return command
+        guard let data = try? Data(contentsOf: storageURL) else { return nil }
+        return try? JSONDecoder().decode(MacSVNWorkbenchCommand.self, from: data)
     }
 
     public func saveCommand(_ command: MacSVNWorkbenchCommand) {
-        if
-            let sharedDefaults = UserDefaults(suiteName: MacSVNLanguageStore.appGroupSuiteName),
-            let data = try? JSONEncoder().encode(command)
-        {
-            sharedDefaults.set(data, forKey: Self.userDefaultsKey)
-        }
-
-        guard let storageURL else {
-            return
-        }
         let fileManager = FileManager.default
         let directoryURL = storageURL.deletingLastPathComponent()
 
@@ -247,24 +217,18 @@ public struct MacSVNWorkbenchCommandStore: Sendable {
             return
         }
 
-        DistributedNotificationCenter.default().post(
-            name: Self.distributedNotificationName,
-            object: nil
+        DistributedNotificationCenter.default().postNotificationName(
+            Self.distributedNotificationName, object: nil, userInfo: nil, deliverImmediately: true
         )
     }
 
-    public func clearCommand() {
-        if let sharedDefaults = UserDefaults(suiteName: MacSVNLanguageStore.appGroupSuiteName) {
-            sharedDefaults.removeObject(forKey: Self.userDefaultsKey)
-        }
-        if let storageURL {
-            try? FileManager.default.removeItem(at: storageURL)
-        }
+    public func clearCommand(id: UUID? = nil) {
+        if let id, loadCommand()?.id != id { return }
+        try? FileManager.default.removeItem(at: storageURL)
     }
 
-    private var storageURL: URL? {
-        macSVNSharedAppSupportDirectory()?
-            .appending(path: "workbench-command.json")
+    private var storageURL: URL {
+        MacSVNStorage.finderDirectory.appending(path: "workbench-command.json")
     }
 }
 
@@ -358,9 +322,15 @@ public struct MacSVNLocalizer: Sendable {
         )
     }
     public func finderDiffReadyText(selectedCount: Int) -> String {
-        choose(
-            english: "Loaded \(selectedCount) selected path(s) from Finder. Open the diff panel or launch the configured external diff tool.",
-            chinese: "已从访达载入 \(selectedCount) 个所选路径。可在差异面板查看，或启动已配置的外部比较工具。"
+        guard selectedCount > 0 else {
+            return choose(
+                english: "No changes found for the Finder selection.",
+                chinese: "访达所选路径没有可比较的变更。"
+            )
+        }
+        return choose(
+            english: "Loaded \(selectedCount) path(s) from Finder for comparison.",
+            chinese: "已从访达载入 \(selectedCount) 个路径进行比较。"
         )
     }
     public var invalidWorkingCopyRoot: String {
@@ -471,6 +441,8 @@ public struct MacSVNLocalizer: Sendable {
         switch command {
         case .updateWorkingCopy:
             return choose(english: "Update Working Copy", chinese: "拉取")
+        case .addSelected:
+            return choose(english: "Add to SVN...", chinese: "添加到 SVN...")
         case .commitSelected:
             return choose(english: "Commit Selected...", chinese: "提交所选...")
         case .diffSelected:
@@ -478,7 +450,7 @@ public struct MacSVNLocalizer: Sendable {
         case .refreshNow:
             return choose(english: "Refresh Cached Status", chinese: "刷新缓存状态")
         case .openInWorkbench:
-            return choose(english: "Open in SVN Workbench", chinese: "在 MacSVN 工作台中打开")
+            return choose(english: "Open in MacTortoiseSVN", chinese: "在 MacTortoiseSVN 中打开")
         }
     }
 
@@ -493,6 +465,7 @@ public struct MacSVNLocalizer: Sendable {
 }
 
 public enum FinderBadgeKind: String, Sendable, Hashable, Codable, CaseIterable {
+    case normal
     case modified
     case added
     case deleted
@@ -506,6 +479,8 @@ public enum FinderBadgeKind: String, Sendable, Hashable, Codable, CaseIterable {
 
     public var badgeLabel: String {
         switch self {
+        case .normal:
+            return "Up to date"
         case .modified:
             return "Modified"
         case .added:
@@ -523,6 +498,8 @@ public enum FinderBadgeKind: String, Sendable, Hashable, Codable, CaseIterable {
 
     public var symbol: String {
         switch self {
+        case .normal:
+            return "✓"
         case .modified:
             return "M"
         case .added:
@@ -542,7 +519,7 @@ public enum FinderBadgeKind: String, Sendable, Hashable, Codable, CaseIterable {
         switch self {
         case .descendantDirty:
             return 18
-        case .modified, .added, .deleted, .conflicted, .unversioned:
+        case .normal, .modified, .added, .deleted, .conflicted, .unversioned:
             return 28
         }
     }
@@ -555,7 +532,7 @@ public enum FinderBadgeKind: String, Sendable, Hashable, Codable, CaseIterable {
             return -1
         case .descendantDirty:
             return 2
-        case .modified, .conflicted, .unversioned:
+        case .normal, .modified, .conflicted, .unversioned:
             return 0
         }
     }
@@ -603,6 +580,7 @@ public struct FinderBadgeResponse: Sendable, Hashable, Codable {
 
 public enum FinderMenuCommand: String, Sendable, Hashable, Codable, CaseIterable {
     case updateWorkingCopy
+    case addSelected
     case commitSelected
     case diffSelected
     case refreshNow
@@ -643,45 +621,54 @@ public struct FinderMenuResponse: Sendable, Hashable, Codable {
     }
 }
 
-public struct FinderBadgeResolver: Sendable {
-    public init() {
-    }
+/// Built once per snapshot, shared by badge requests and synchronous Finder menus.
+public struct FinderStatusIndex: Sendable {
+    private var badges: [String: FinderBadgeKind] = [:]
 
-    public func assignments(
-        for visiblePaths: [String],
-        snapshot: BadgeSnapshot
-    ) -> [FinderBadgeAssignment] {
-        let standardizedEntries = Dictionary(
-            uniqueKeysWithValues: snapshot.entries.map { key, value in
-                (standardizedPath(key), value)
+    public init(snapshot: BadgeSnapshot) {
+        let root = standardizedPath(snapshot.rootPath)
+        let prefix = root == "/" ? "/" : root + "/"
+        for (path, status) in snapshot.entries {
+            let path = standardizedPath(path)
+            guard path == root || path.hasPrefix(prefix), let badge = badgeKind(for: status) else {
+                continue
             }
-        )
-
-        return visiblePaths.compactMap { path in
-            let standardized = standardizedPath(path)
-            if let directStatus = standardizedEntries[standardized],
-               let kind = badgeKind(for: directStatus) {
-                return FinderBadgeAssignment(path: standardized, kind: kind)
+            if badge != .normal || badges[path] == nil {
+                badges[path] = badge
             }
-
-            if standardized == standardizedPath(snapshot.rootPath), !standardizedEntries.isEmpty {
-                return FinderBadgeAssignment(path: standardized, kind: .descendantDirty)
+            guard status.isDirty else { continue }
+            var parent = path
+            while parent != root {
+                parent = (parent as NSString).deletingLastPathComponent
+                if badges[parent] == .descendantDirty { break }
+                if badges[parent] == nil || badges[parent] == .normal {
+                    badges[parent] = .descendantDirty
+                }
             }
-
-            guard hasDirtyDescendant(for: standardized, entries: standardizedEntries) else {
-                return nil
-            }
-
-            return FinderBadgeAssignment(path: standardized, kind: .descendantDirty)
         }
     }
 
-    private func hasDirtyDescendant(
-        for path: String,
-        entries: [String: VersionControlStatus]
-    ) -> Bool {
-        let prefix = path.hasSuffix("/") ? path : path + "/"
-        return entries.keys.contains(where: { $0.hasPrefix(prefix) })
+    public func badge(for path: String) -> FinderBadgeKind? {
+        badges[standardizedPath(path)]
+    }
+
+    public func badgeTargets(requested: Set<URL>, openFolders: Set<String>) -> Set<URL> {
+        guard !openFolders.isEmpty else { return requested }
+        // Finder can start requesting badges only for new items in an open folder.
+        // Include the cached siblings and prefer Finder's URL for any requested directory.
+        let requestedPaths = Set(requested.map(\.path))
+        var targets = requested
+        for path in badges.keys where !requestedPaths.contains(path) {
+            if openFolders.contains((path as NSString).deletingLastPathComponent) {
+                targets.insert(URL(fileURLWithPath: path, isDirectory: false))
+            }
+        }
+        return targets
+    }
+
+    fileprivate func isDirty(_ path: String) -> Bool {
+        guard let badge = badges[path] else { return false }
+        return badge != .normal && badge != .unversioned
     }
 
     private func badgeKind(for status: VersionControlStatus) -> FinderBadgeKind? {
@@ -696,8 +683,25 @@ public struct FinderBadgeResolver: Sendable {
             return .conflicted
         case .unversioned:
             return .unversioned
-        case .normal, .ignored, .external, .locked:
+        case .normal:
+            return .normal
+        case .ignored, .external, .locked:
             return nil
+        }
+    }
+}
+
+public struct FinderBadgeResolver: Sendable {
+    public init() {}
+
+    public func assignments(
+        for visiblePaths: [String],
+        snapshot: BadgeSnapshot
+    ) -> [FinderBadgeAssignment] {
+        let index = FinderStatusIndex(snapshot: snapshot)
+        return visiblePaths.compactMap { path in
+            guard let kind = index.badge(for: path) else { return nil }
+            return FinderBadgeAssignment(path: standardizedPath(path), kind: kind)
         }
     }
 }
@@ -711,24 +715,35 @@ public struct FinderContextMenuBuilder: Sendable {
         snapshot: BadgeSnapshot?,
         language: MacSVNLanguage = MacSVNLanguageStore().loadLanguage()
     ) -> [FinderMenuActionDescriptor] {
-        let standardizedSelection = Array(Set(selectedPaths.map(standardizedPath))).sorted()
-        guard !standardizedSelection.isEmpty else {
-            return []
-        }
+        actions(for: selectedPaths, index: snapshot.map(FinderStatusIndex.init), language: language)
+    }
+
+    public func actions(
+        for selectedPaths: [String],
+        index: FinderStatusIndex?,
+        language: MacSVNLanguage
+    ) -> [FinderMenuActionDescriptor] {
+        let selection = Set(selectedPaths.map(standardizedPath))
+        guard !selection.isEmpty else { return [] }
 
         let localizer = MacSVNLocalizer(language: language)
+        let canCommit = selection.contains { index?.isDirty($0) == true }
+        let canDiff = canCommit && selection.count <= 2
 
-        let dirtySelectionCount = standardizedSelection.filter { path in
-            isDirty(path: path, snapshot: snapshot)
-        }.count
-        let canCommit = dirtySelectionCount > 0
-        let canDiff = dirtySelectionCount > 0 && standardizedSelection.count <= 2
-
-        return [
+        var actions = [
             FinderMenuActionDescriptor(
                 command: .updateWorkingCopy,
                 title: localizer.title(for: .updateWorkingCopy)
             ),
+        ]
+        if selection.contains(where: { index?.badge(for: $0) == .unversioned }) {
+            actions.append(FinderMenuActionDescriptor(
+                command: .addSelected,
+                title: localizer.title(for: .addSelected)
+            ))
+        }
+
+        return actions + [
             FinderMenuActionDescriptor(
                 command: .commitSelected,
                 title: localizer.title(for: .commitSelected),
@@ -749,24 +764,6 @@ public struct FinderContextMenuBuilder: Sendable {
             ),
         ]
     }
-
-    private func isDirty(path: String, snapshot: BadgeSnapshot?) -> Bool {
-        guard let snapshot else {
-            return false
-        }
-
-        let standardizedEntries = Dictionary(
-            uniqueKeysWithValues: snapshot.entries.map { key, value in
-                (standardizedPath(key), value)
-            }
-        )
-        if let status = standardizedEntries[path] {
-            return status.isDirty
-        }
-
-        let prefix = path.hasSuffix("/") ? path : path + "/"
-        return standardizedEntries.keys.contains(where: { $0.hasPrefix(prefix) })
-    }
 }
 
 func standardizedPath(_ path: String) -> String {
@@ -774,50 +771,7 @@ func standardizedPath(_ path: String) -> String {
 }
 
 func macSVNSharedAppSupportDirectory() -> URL? {
-    macSVNSharedAppSupportDirectories().first
-}
-
-func macSVNSharedAppSupportDirectories() -> [URL] {
-    let fileManager = FileManager.default
-    var baseDirectories: [URL] = []
-
-    if let appGroupURL = fileManager.containerURL(
-        forSecurityApplicationGroupIdentifier: MacSVNLanguageStore.appGroupSuiteName
-    ) {
-        baseDirectories.append(appGroupURL)
-    } else if isRunningInsideExtension() {
-        return []
-    } else {
-        baseDirectories.append(userApplicationSupportDirectory(fileManager: fileManager))
-    }
-
-    if !isRunningInsideExtension() {
-        let userSupportDirectory = userApplicationSupportDirectory(fileManager: fileManager)
-        if !baseDirectories.contains(userSupportDirectory) {
-            baseDirectories.append(userSupportDirectory)
-        }
-    }
-
-    var existingDirectories: [URL] = []
-    var fallbackDirectories: [URL] = []
-
-    for baseDirectory in baseDirectories {
-        let preferredDirectory = baseDirectory.appending(path: "MacTortoiseSVN")
-        let legacyDirectory = baseDirectory.appending(path: "MacSVNWorkbench")
-
-        for directory in [preferredDirectory, legacyDirectory] {
-            if fileManager.fileExists(atPath: directory.path) {
-                existingDirectories.append(directory)
-            } else {
-                fallbackDirectories.append(directory)
-            }
-        }
-    }
-
-    var seenPaths = Set<String>()
-    return (existingDirectories + fallbackDirectories).filter { directory in
-        seenPaths.insert(directory.path).inserted
-    }
+    MacSVNStorage.finderDirectory
 }
 
 public func macSVNDiagnosticLogURL(fileName: String) -> URL? {

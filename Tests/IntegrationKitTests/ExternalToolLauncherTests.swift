@@ -1,5 +1,5 @@
 @testable import IntegrationKit
-import XCTest
+import Testing
 
 actor RecordingExternalToolRunner: ExternalToolCommandRunning {
     private var results: [ExternalToolInvocationResult]
@@ -22,8 +22,8 @@ actor RecordingExternalToolRunner: ExternalToolCommandRunning {
     }
 }
 
-final class ExternalToolLauncherTests: XCTestCase {
-    func testInvocationRequestReplacesPlaceholders() async throws {
+struct ExternalToolLauncherTests {
+    @Test func testInvocationRequestReplacesPlaceholders() async throws {
         let runner = RecordingExternalToolRunner(results: [])
         let launcher = ExternalToolLauncher(runner: runner)
         let profile = ExternalToolProfile(
@@ -40,14 +40,14 @@ final class ExternalToolLauncherTests: XCTestCase {
             rightPath: "/tmp/working.txt"
         )
 
-        XCTAssertEqual(request.launchPath, "/usr/bin/open")
-        XCTAssertEqual(
-            request.arguments,
+        #expect(request.launchPath == "/usr/bin/open")
+        #expect(
+            request.arguments ==
             ["-a", "Beyond Compare", "/tmp/base.txt", "/tmp/working.txt"]
         )
     }
 
-    func testLaunchThrowsWhenDirectoryDiffIsUnsupported() async throws {
+    @Test func testLaunchThrowsWhenDirectoryDiffIsUnsupported() async throws {
         let runner = RecordingExternalToolRunner(results: [])
         let launcher = ExternalToolLauncher(runner: runner)
         let profile = ExternalToolProfile(
@@ -65,13 +65,13 @@ final class ExternalToolLauncherTests: XCTestCase {
                 rightPath: "/tmp/working",
                 isDirectory: true
             )
-            XCTFail("Expected directory diff launch to throw.")
+            Issue.record("Expected directory diff launch to throw.")
         } catch let error as ExternalToolLauncherError {
-            XCTAssertEqual(error, .directoryDiffUnsupported("BBEdit"))
+            #expect(error == .directoryDiffUnsupported("BBEdit"))
         }
     }
 
-    func testLaunchRunsProfileCommand() async throws {
+    @Test func testLaunchRunsProfileCommand() async throws {
         let runner = RecordingExternalToolRunner(
             results: [
                 ExternalToolInvocationResult(exitCode: 0, stderr: ""),
@@ -92,8 +92,8 @@ final class ExternalToolLauncherTests: XCTestCase {
         )
         let requests = await runner.requests()
 
-        XCTAssertEqual(requests.count, 1)
-        XCTAssertEqual(requests[0].launchPath, "/usr/bin/open")
-        XCTAssertEqual(requests[0].arguments, ["/tmp/file.txt"])
+        #expect(requests.count == 1)
+        #expect(requests[0].launchPath == "/usr/bin/open")
+        #expect(requests[0].arguments == ["/tmp/file.txt"])
     }
 }

@@ -1,5 +1,6 @@
 @testable import SVNCore
-import XCTest
+import Foundation
+import Testing
 
 actor RecordingSubversionRunner: SubversionCommandRunning {
     private var results: [SubversionCLIInvocationResult]
@@ -23,8 +24,71 @@ actor RecordingSubversionRunner: SubversionCommandRunning {
     }
 }
 
-final class SubversionRepositoryInspectorTests: XCTestCase {
-    func testSummaryParsesRepositoryMetadataFromInfoXML() async throws {
+struct SubversionRepositoryInspectorTests {
+    @Test func testLoginWaitsForCompleteSVNPromptAndIncludesCertificateDetails() throws {
+        let details = "Error validating server certificate for 'https://example.test:443':\n - Fingerprint: AA:BB\n"
+        let question = "(R)eject, accept (t)emporarily or accept (p)ermanently? "
+        #expect(try SVNLoginInteraction.question(in: details + question.dropLast()) == nil)
+        #expect(try SVNLoginInteraction.question(in: details + question) == .certificate(details: details))
+        #expect(try SVNLoginInteraction.question(in: "Authentication realm: <https://example.test>\nUsername: ") == .username)
+        #expect(try SVNLoginInteraction.question(in: "Password for 'alice': ") == .password(username: "alice"))
+        #expect(throws: SVNLoginError.self) {
+            try SVNLoginInteraction.question(in: "Store password unencrypted (yes/no)? ")
+        }
+    }
+
+    @Test func testLoginCancellationClosesInputWithoutAcceptingCertificate() async throws {
+        let output = Pipe()
+        let input = Pipe()
+        let question = """
+        Error validating server certificate for 'https://example.test:443':
+         - Fingerprint: AA:BB
+        (R)eject, accept (t)emporarily or accept (p)ermanently?
+        """ + " "
+        try output.fileHandleForWriting.write(contentsOf: Data(question.utf8))
+        try output.fileHandleForWriting.close()
+        let login = SVNLoginInteraction(host: "example.test", port: 443) { _ in nil }
+        await #expect(throws: CancellationError.self) {
+            try await login.respond(to: output.fileHandleForReading, via: input.fileHandleForWriting)
+        }
+        #expect(input.fileHandleForReading.readDataToEndOfFile().isEmpty)
+    }
+
+    @Test func testLoginKeepsAccountInputOutOfDiagnostics() async throws {
+        let output = Pipe()
+        let input = Pipe()
+        let questions = "Authentication realm: <https://example.test:443>\nUsername: Password for 'alice': "
+        try output.fileHandleForWriting.write(contentsOf: Data(questions.utf8))
+        try output.fileHandleForWriting.close()
+        let login = SVNLoginInteraction(host: "example.test", port: 443) { question in
+            switch question {
+            case .username: return .input("alice")
+            case .password: return .input("mock input")
+            case .certificate: return nil
+            }
+        }
+        let diagnostics = try await login.respond(to: output.fileHandleForReading, via: input.fileHandleForWriting)
+        #expect(diagnostics.isEmpty)
+        #expect(input.fileHandleForReading.readDataToEndOfFile() == Data("alice\nmock input\n".utf8))
+    }
+
+    @Test func testLoginRejectsAnUnexpectedAuthenticationPortBeforeAskingForInput() async throws {
+        let output = Pipe()
+        let input = Pipe()
+        let question = "Authentication realm: <https://example.test:443> repository\nPassword for 'alice': "
+        try output.fileHandleForWriting.write(contentsOf: Data(question.utf8))
+        try output.fileHandleForWriting.close()
+        let login = SVNLoginInteraction(host: "example.test", port: 9000) { _ in
+            Issue.record("Unexpected authentication realm")
+            return nil
+        }
+        await #expect(throws: SVNLoginError.self) {
+            try await login.respond(to: output.fileHandleForReading, via: input.fileHandleForWriting)
+        }
+        #expect(input.fileHandleForReading.readDataToEndOfFile().isEmpty)
+    }
+
+    @Test func testSummaryParsesRepositoryMetadataFromInfoXML() async throws {
         let xml = """
         <?xml version="1.0" encoding="UTF-8"?>
         <info>
@@ -57,18 +121,18 @@ final class SubversionRepositoryInspectorTests: XCTestCase {
         let summary = try await inspector.summary(at: "/repo/project", context: .foreground)
         let requests = await runner.requests()
 
-        XCTAssertEqual(summary.workingCopyRoot, "/repo/project")
-        XCTAssertEqual(summary.repositoryURL, "https://svn.example.com/repos/project/trunk")
-        XCTAssertEqual(summary.repositoryRootURL, "https://svn.example.com/repos/project")
-        XCTAssertEqual(summary.revision, 128)
-        XCTAssertEqual(summary.lastChangedRevision, 127)
-        XCTAssertEqual(summary.lastChangedAuthor, "alice")
-        XCTAssertEqual(summary.workingCopyUUID, "1234-5678")
-        XCTAssertEqual(requests.count, 1)
-        XCTAssertEqual(requests[0].arguments, ["info", "--xml", "--", "/repo/project"])
+        #expect(summary.workingCopyRoot == "/repo/project")
+        #expect(summary.repositoryURL == "https://svn.example.com/repos/project/trunk")
+        #expect(summary.repositoryRootURL == "https://svn.example.com/repos/project")
+        #expect(summary.revision == 128)
+        #expect(summary.lastChangedRevision == 127)
+        #expect(summary.lastChangedAuthor == "alice")
+        #expect(summary.workingCopyUUID == "1234-5678")
+        #expect(requests.count == 1)
+        #expect(requests[0].arguments == ["info", "--xml", "--", "/repo/project"])
     }
 
-    func testRecentHistoryParsesLogEntriesFromXML() async throws {
+    @Test func testRecentHistoryParsesLogEntriesFromXML() async throws {
         let infoXML = """
         <?xml version="1.0" encoding="UTF-8"?>
         <info>
@@ -121,23 +185,23 @@ final class SubversionRepositoryInspectorTests: XCTestCase {
         )
         let requests = await runner.requests()
 
-        XCTAssertEqual(entries.count, 2)
-        XCTAssertEqual(entries[0].revision, 128)
-        XCTAssertEqual(entries[0].author, "alice")
-        XCTAssertEqual(entries[0].message, "Fix finder menu dispatch")
-        XCTAssertEqual(entries[1].revision, 127)
-        XCTAssertEqual(entries[1].author, "bob")
-        XCTAssertEqual(entries[1].message, "")
-        XCTAssertEqual(requests.count, 2)
-        XCTAssertEqual(requests[0].arguments, ["info", "--xml", "--", "/repo/project"])
-        XCTAssertEqual(
-            requests[1].arguments,
+        #expect(entries.count == 2)
+        #expect(entries[0].revision == 128)
+        #expect(entries[0].author == "alice")
+        #expect(entries[0].message == "Fix finder menu dispatch")
+        #expect(entries[1].revision == 127)
+        #expect(entries[1].author == "bob")
+        #expect(entries[1].message == "")
+        #expect(requests.count == 2)
+        #expect(requests[0].arguments == ["info", "--xml", "--", "/repo/project"])
+        #expect(
+            requests[1].arguments ==
             ["log", "--xml", "-l", "2", "--", "https://svn.example.com/repos/project/trunk"]
         )
-        XCTAssertEqual(requests[1].workingDirectory, "/repo/project")
+        #expect(requests[1].workingDirectory == "/repo/project")
     }
 
-    func testRecentHistoryUsesRepositoryURLDirectlyWhenCallerProvidesURL() async throws {
+    @Test func testRecentHistoryUsesRepositoryURLDirectlyWhenCallerProvidesURL() async throws {
         let xml = """
         <?xml version="1.0" encoding="UTF-8"?>
         <log>
@@ -162,17 +226,17 @@ final class SubversionRepositoryInspectorTests: XCTestCase {
         )
         let requests = await runner.requests()
 
-        XCTAssertEqual(entries.count, 1)
-        XCTAssertEqual(entries[0].revision, 5)
-        XCTAssertEqual(requests.count, 1)
-        XCTAssertEqual(
-            requests[0].arguments,
+        #expect(entries.count == 1)
+        #expect(entries[0].revision == 5)
+        #expect(requests.count == 1)
+        #expect(
+            requests[0].arguments ==
             ["log", "--xml", "-l", "1", "--", "https://svn.example.com/repos/project/trunk"]
         )
-        XCTAssertNil(requests[0].workingDirectory)
+        #expect(requests[0].workingDirectory == nil)
     }
 
-    func testLogDetailParsesChangedPathsFromVerboseXML() async throws {
+    @Test func testLogDetailParsesChangedPathsFromVerboseXML() async throws {
         let xml = """
         <?xml version="1.0" encoding="UTF-8"?>
         <log>
@@ -201,22 +265,22 @@ final class SubversionRepositoryInspectorTests: XCTestCase {
         )
         let requests = await runner.requests()
 
-        XCTAssertEqual(detail.entry.revision, 128)
-        XCTAssertEqual(detail.entry.author, "alice")
-        XCTAssertEqual(detail.entry.message, "Prepare release")
-        XCTAssertEqual(detail.changedPaths.count, 2)
-        XCTAssertEqual(detail.changedPaths[0].path, "/trunk/README.md")
-        XCTAssertEqual(detail.changedPaths[0].action, "M")
-        XCTAssertEqual(detail.changedPaths[0].kind, "file")
-        XCTAssertEqual(detail.changedPaths[0].textModified, true)
-        XCTAssertEqual(detail.changedPaths[0].propertyModified, false)
-        XCTAssertEqual(detail.changedPaths[1].path, "/branches/release")
-        XCTAssertEqual(detail.changedPaths[1].action, "A")
-        XCTAssertEqual(requests.count, 1)
-        XCTAssertEqual(requests[0].arguments, ["log", "--xml", "-v", "-r", "128", "--", "/repo/project"])
+        #expect(detail.entry.revision == 128)
+        #expect(detail.entry.author == "alice")
+        #expect(detail.entry.message == "Prepare release")
+        #expect(detail.changedPaths.count == 2)
+        #expect(detail.changedPaths[0].path == "/trunk/README.md")
+        #expect(detail.changedPaths[0].action == "M")
+        #expect(detail.changedPaths[0].kind == "file")
+        #expect(detail.changedPaths[0].textModified == true)
+        #expect(detail.changedPaths[0].propertyModified == false)
+        #expect(detail.changedPaths[1].path == "/branches/release")
+        #expect(detail.changedPaths[1].action == "A")
+        #expect(requests.count == 1)
+        #expect(requests[0].arguments == ["log", "--xml", "-v", "-r", "128", "--", "/repo/project"])
     }
 
-    func testBrowseParsesRepositoryListingFromXML() async throws {
+    @Test func testBrowseParsesRepositoryListingFromXML() async throws {
         let xml = """
         <?xml version="1.0" encoding="UTF-8"?>
         <lists>
@@ -252,21 +316,21 @@ final class SubversionRepositoryInspectorTests: XCTestCase {
         )
         let requests = await runner.requests()
 
-        XCTAssertEqual(listing.baseURL, "https://svn.example.com/repos/project/trunk")
-        XCTAssertEqual(listing.entries.count, 2)
-        XCTAssertTrue(listing.entries[0].isDirectory)
-        XCTAssertEqual(listing.entries[0].name, "docs")
-        XCTAssertEqual(listing.entries[0].fullURL, "https://svn.example.com/repos/project/trunk/docs/")
-        XCTAssertFalse(listing.entries[1].isDirectory)
-        XCTAssertEqual(listing.entries[1].name, "README.md")
-        XCTAssertEqual(listing.entries[1].size, 128)
-        XCTAssertEqual(listing.entries[1].author, "bob")
-        XCTAssertEqual(listing.entries[1].fullURL, "https://svn.example.com/repos/project/trunk/README.md")
-        XCTAssertEqual(requests.count, 1)
-        XCTAssertEqual(requests[0].arguments, ["list", "--xml", "--", "https://svn.example.com/repos/project/trunk"])
+        #expect(listing.baseURL == "https://svn.example.com/repos/project/trunk")
+        #expect(listing.entries.count == 2)
+        #expect(listing.entries[0].isDirectory)
+        #expect(listing.entries[0].name == "docs")
+        #expect(listing.entries[0].fullURL == "https://svn.example.com/repos/project/trunk/docs/")
+        #expect(!listing.entries[1].isDirectory)
+        #expect(listing.entries[1].name == "README.md")
+        #expect(listing.entries[1].size == 128)
+        #expect(listing.entries[1].author == "bob")
+        #expect(listing.entries[1].fullURL == "https://svn.example.com/repos/project/trunk/README.md")
+        #expect(requests.count == 1)
+        #expect(requests[0].arguments == ["list", "--xml", "--", "https://svn.example.com/repos/project/trunk"])
     }
 
-    func testFileContentsUsesCatForRepositoryURL() async throws {
+    @Test func testFileContentsUsesCatForRepositoryURL() async throws {
         let content = "# Readme\nhello\n"
         let runner = RecordingSubversionRunner(
             results: [
@@ -286,17 +350,17 @@ final class SubversionRepositoryInspectorTests: XCTestCase {
         )
         let requests = await runner.requests()
 
-        XCTAssertEqual(preview.sourceIdentifier, "https://svn.example.com/repos/project/trunk/README.md")
-        XCTAssertEqual(preview.text, content)
-        XCTAssertFalse(preview.isBinary)
-        XCTAssertEqual(requests.count, 1)
-        XCTAssertEqual(
-            requests[0].arguments,
+        #expect(preview.sourceIdentifier == "https://svn.example.com/repos/project/trunk/README.md")
+        #expect(preview.text == content)
+        #expect(!preview.isBinary)
+        #expect(requests.count == 1)
+        #expect(
+            requests[0].arguments ==
             ["cat", "--", "https://svn.example.com/repos/project/trunk/README.md"]
         )
     }
 
-    func testWorkingCopyBaseContentsUsesBaseRevision() async throws {
+    @Test func testWorkingCopyBaseContentsUsesBaseRevision() async throws {
         let runner = RecordingSubversionRunner(
             results: [
                 SubversionCLIInvocationResult(stdout: "base\n", stderr: "", exitCode: 0),
@@ -310,13 +374,13 @@ final class SubversionRepositoryInspectorTests: XCTestCase {
         )
         let requests = await runner.requests()
 
-        XCTAssertEqual(preview.text, "base\n")
-        XCTAssertEqual(requests.count, 1)
-        XCTAssertEqual(requests[0].arguments, ["cat", "-r", "BASE", "--", "/repo/project/README.md"])
-        XCTAssertEqual(requests[0].workingDirectory, "/repo/project")
+        #expect(preview.text == "base\n")
+        #expect(requests.count == 1)
+        #expect(requests[0].arguments == ["cat", "-r", "BASE", "--", "/repo/project/README.md"])
+        #expect(requests[0].workingDirectory == "/repo/project")
     }
 
-    func testExportWorkingCopyBaseUsesForceExportCommand() async throws {
+    @Test func testExportWorkingCopyBaseUsesForceExportCommand() async throws {
         let runner = RecordingSubversionRunner(
             results: [
                 SubversionCLIInvocationResult(stdout: "", stderr: "", exitCode: 0),
@@ -331,15 +395,15 @@ final class SubversionRepositoryInspectorTests: XCTestCase {
         )
         let requests = await runner.requests()
 
-        XCTAssertEqual(requests.count, 1)
-        XCTAssertEqual(
-            requests[0].arguments,
+        #expect(requests.count == 1)
+        #expect(
+            requests[0].arguments ==
             ["export", "-r", "BASE", "--force", "--", "/repo/project/Docs", "/tmp/export/Docs"]
         )
-        XCTAssertEqual(requests[0].workingDirectory, "/repo/project")
+        #expect(requests[0].workingDirectory == "/repo/project")
     }
 
-    func testFileContentsMarksBinaryDataAsBinary() async throws {
+    @Test func testFileContentsMarksBinaryDataAsBinary() async throws {
         let binaryData = Data([0x00, 0x01, 0x02, 0x03])
         let runner = RecordingSubversionRunner(
             results: [
@@ -358,8 +422,8 @@ final class SubversionRepositoryInspectorTests: XCTestCase {
             context: .foreground
         )
 
-        XCTAssertTrue(preview.isBinary)
-        XCTAssertNil(preview.text)
-        XCTAssertEqual(preview.byteCount, 4)
+        #expect(preview.isBinary)
+        #expect(preview.text == nil)
+        #expect(preview.byteCount == 4)
     }
 }

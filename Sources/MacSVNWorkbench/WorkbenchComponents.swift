@@ -89,6 +89,7 @@ struct ToolbarActionButton: View {
         }
         .buttonStyle(.plain)
         .disabled(!isEnabled)
+        .help(title)
     }
 }
 

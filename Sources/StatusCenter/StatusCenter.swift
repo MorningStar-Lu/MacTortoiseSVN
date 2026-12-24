@@ -46,20 +46,26 @@ public actor StatusCenter {
     public func warmStatusIndex(
         for rootPath: String,
         changedPaths: [String] = [],
+        badgeEntryLimit: Int? = nil,
         context: SVNCommandContext = .background
     ) async throws -> BadgeSnapshot {
-        let options = changedPaths.isEmpty || changedPaths.count > configuration.changedPathBatchSize
-            ? StatusQueryOptions.badges
-            : StatusQueryOptions.commitSheet
+        // Both kinds of refresh replace the whole snapshot, including confirmed clean files.
+        let items = try await client.status(at: rootPath, options: .badges, context: context)
 
-        let items = try await client.status(at: rootPath, options: options, context: context)
-
+        let limit = badgeEntryLimit ?? configuration.badgeEntryLimit
         var entries: [String: VersionControlStatus] = [:]
         for item in items where item.isDirty {
             let badgeStatus = item.propertyModified && !item.status.isDirty ? VersionControlStatus.modified : item.status
             entries[item.path] = badgeStatus
-            if entries.count >= configuration.badgeEntryLimit {
+            if entries.count >= limit {
                 break
+            }
+        }
+        // Changes take priority when a large checkout exceeds the cache limit.
+        for status in [VersionControlStatus.unversioned, .normal] {
+            for item in items where item.status == status && !item.isDirty {
+                guard entries.count < limit else { break }
+                entries[item.path] = status
             }
         }
 

@@ -57,17 +57,20 @@ public struct StatusQueryOptions: Sendable, Hashable, Codable {
     public var recursive: Bool
     public var includeIgnored: Bool
     public var includeUnversioned: Bool
+    public var includeNormal: Bool?
 
-    public init(recursive: Bool, includeIgnored: Bool, includeUnversioned: Bool) {
+    public init(recursive: Bool, includeIgnored: Bool, includeUnversioned: Bool, includeNormal: Bool? = nil) {
         self.recursive = recursive
         self.includeIgnored = includeIgnored
         self.includeUnversioned = includeUnversioned
+        self.includeNormal = includeNormal
     }
 
     public static let badges = StatusQueryOptions(
         recursive: true,
         includeIgnored: false,
-        includeUnversioned: false
+        includeUnversioned: true,
+        includeNormal: true
     )
 
     public static let commitSheet = StatusQueryOptions(

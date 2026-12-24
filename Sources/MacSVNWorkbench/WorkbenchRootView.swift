@@ -133,6 +133,11 @@ struct WorkbenchRootView: View {
         .onChange(of: model.language) { _, _ in
             hostWindow?.title = localizer.appTitle
         }
+        .sheet(isPresented: $model.isDiffSheetPresented) {
+            diffPreviewPanel(inSheet: true)
+                .frame(minWidth: 640, minHeight: 480)
+                .padding()
+        }
         .tint(CommitPalette.accent)
     }
 
@@ -259,16 +264,19 @@ struct WorkbenchRootView: View {
         }
     }
 
+    @ViewBuilder
     private func updateActivityMetrics(_ activity: WorkbenchModel.UpdateActivity, tint: Color) -> some View {
-        HStack(spacing: 8) {
-            InlineCapsule(text: localizer.updateActivityRevisionText(activity.revision), tint: tint)
-            InlineCapsule(text: localizer.updateActivityPathCountText(activity.displayPaths.count), tint: CommitPalette.accent)
-            InlineCapsule(
-                text: activity.hasConflicts ? localizer.updateActivityConflictText : localizer.updateActivityCleanText,
-                tint: activity.hasConflicts ? Color.orange : Color.green
-            )
+        if case .completed = activity.state {
+            HStack(spacing: 8) {
+                InlineCapsule(text: localizer.updateActivityRevisionText(activity.revision), tint: tint)
+                InlineCapsule(text: localizer.updateActivityPathCountText(activity.displayPaths.count), tint: CommitPalette.accent)
+                InlineCapsule(
+                    text: activity.hasConflicts ? localizer.updateActivityConflictText : localizer.updateActivityCleanText,
+                    tint: activity.hasConflicts ? Color.orange : Color.green
+                )
+            }
+            .fixedSize(horizontal: true, vertical: false)
         }
-        .fixedSize(horizontal: true, vertical: false)
     }
 
     @ViewBuilder
@@ -279,6 +287,7 @@ struct WorkbenchRootView: View {
                 .font(.system(size: 12, weight: .semibold))
                 .foregroundStyle(CommitPalette.error)
                 .fixedSize(horizontal: false, vertical: true)
+                .textSelection(.enabled)
         case .running:
             Text(localizer.updatingWorkingCopyText)
                 .font(.system(size: 12, weight: .medium))
@@ -393,18 +402,18 @@ struct WorkbenchRootView: View {
                 }
             }
 
-            if layout.pathBarWraps || layout.usesMinimalCommitMode {
+            if layout.pathBarWraps {
                 VStack(alignment: .leading, spacing: 10) {
                     workingCopyField
                     if !isTopBarCollapsed {
-                        actionBar(compact: layout.usesMinimalCommitMode)
+                        actionBar
                     }
                 }
             } else {
                 HStack(spacing: 10) {
                     workingCopyField
                     if !isTopBarCollapsed {
-                        actionBar(compact: false)
+                        actionBar
                     }
                 }
             }
@@ -446,12 +455,12 @@ struct WorkbenchRootView: View {
                 ViewThatFits {
                     HStack(spacing: 8) {
                         compactWorkingCopyField
-                        actionBar(compact: true)
+                        actionBar
                     }
 
                     VStack(alignment: .leading, spacing: 8) {
                         compactWorkingCopyField
-                        actionBar(compact: true)
+                        actionBar
                     }
                 }
             }
@@ -539,13 +548,15 @@ struct WorkbenchRootView: View {
         .fixedSize(horizontal: true, vertical: false)
     }
 
-    private func workbenchIcon(size: CGFloat, cornerRadius: CGFloat, borderWidth: CGFloat) -> some View {
-        let bundledImage = NSImage(named: "MacTortoiseSVNIcon")
-            ?? Bundle.module.image(forResource: "MacTortoiseSVNIcon")
-            ?? NSImage(named: NSImage.applicationIconName)
-            ?? NSImage(size: NSSize(width: size, height: size))
+    private static let iconImage: NSImage = {
+        // SwiftPM's Bundle.module looks beside the executable or in the original build tree.
+        let resources = Bundle.main.url(forResource: "MacTortoiseSVN_MacSVNWorkbench", withExtension: "bundle")
+            .flatMap(Bundle.init(url:)) ?? Bundle.module
+        return resources.image(forResource: "MacTortoiseSVNIcon") ?? NSApp.applicationIconImage
+    }()
 
-        return Image(nsImage: bundledImage)
+    private func workbenchIcon(size: CGFloat, cornerRadius: CGFloat, borderWidth: CGFloat) -> some View {
+        Image(nsImage: Self.iconImage)
             .resizable()
             .scaledToFill()
             .frame(width: size, height: size)
@@ -627,127 +638,91 @@ struct WorkbenchRootView: View {
         .frame(minWidth: 260, maxWidth: .infinity)
     }
 
-    private func actionBar(compact: Bool) -> some View {
-        ScrollView(.horizontal, showsIndicators: false) {
+    @ViewBuilder
+    private var actionBar: some View {
+        if model.visibilityPrefs.showActionToolbar {
             HStack(spacing: 8) {
-                ToolbarActionButton(
-                    title: localizer.refreshSnapshot,
-                    symbol: "arrow.clockwise",
-                    isEnabled: model.canRefresh
-                ) {
-                    model.refreshSnapshot(forceFullRefresh: true)
+                ViewThatFits(in: .horizontal) {
+                    primaryActions
+                    primaryActions.labelStyle(.iconOnly)
                 }
 
-                if !compact {
-                    ToolbarActionButton(
-                        title: localizer.refreshIfNeeded,
-                        symbol: "arrow.triangle.2.circlepath",
-                        isEnabled: model.canRefresh
-                    ) {
+                Menu {
+                    Button(localizer.contextShowDiff, systemImage: "doc.text.magnifyingglass") {
+                        if let entry = model.primarySelectedEntry {
+                            model.selectAndShowDiff(for: entry.id)
+                        }
+                    }
+                    .disabled(model.selectedCount != 1 || model.primarySelectedEntry?.status == .unversioned)
+                    Button(localizer.clearSelection, systemImage: "eraser", action: model.clearSelection)
+                        .disabled(model.selectedPaths.isEmpty)
+                    Button(localizer.revertSelected, systemImage: "arrow.uturn.backward.circle", action: model.revertSelected)
+                        .disabled(!model.canRevertSelected)
+                    Button(localizer.resolveSelected, systemImage: "checkmark.circle", action: model.resolveSelected)
+                        .disabled(!model.canResolveSelected)
+
+                    Divider()
+                    Button(localizer.connectRepository, systemImage: "key", action: model.connectRepository)
+                        .disabled(!model.canUpdateWorkingCopy)
+                    Button(localizer.importToRepository, systemImage: "square.and.arrow.up", action: model.importToRepository)
+                        .disabled(model.isBusy)
+                    Button(localizer.exportWorkingCopy, systemImage: "archivebox", action: model.exportWorkingCopy)
+                        .disabled(model.isBusy)
+                    Button(localizer.switchWorkingCopy, systemImage: "arrow.triangle.branch", action: model.switchWorkingCopy)
+                        .disabled(!model.canUpdateWorkingCopy)
+                    Button(localizer.relocateWorkingCopy, systemImage: "arrow.turn.up.right", action: model.relocateWorkingCopy)
+                        .disabled(!model.canUpdateWorkingCopy)
+                    Button(localizer.cleanupWorkingCopy, systemImage: "wrench.and.screwdriver", action: model.cleanupWorkingCopy)
+                        .disabled(!model.canCleanupWorkingCopy)
+
+                    Divider()
+                    Button(localizer.refreshIfNeeded, systemImage: "arrow.triangle.2.circlepath") {
                         model.refreshSnapshot(forceFullRefresh: false)
                     }
-
-                    ToolbarActionButton(
-                        title: localizer.checkoutWorkingCopy,
-                        symbol: "square.and.arrow.down",
-                        isEnabled: !model.isBusy
-                    ) {
-                        model.checkoutWorkingCopy()
-                    }
-
-                    ToolbarActionButton(
-                        title: localizer.importToRepository,
-                        symbol: "square.and.arrow.up",
-                        isEnabled: !model.isBusy
-                    ) {
-                        model.importToRepository()
-                    }
-
-                    ToolbarActionButton(
-                        title: localizer.exportWorkingCopy,
-                        symbol: "archivebox",
-                        isEnabled: !model.isBusy
-                    ) {
-                        model.exportWorkingCopy()
-                    }
+                    .disabled(!model.canRefresh)
+                    Button(
+                        model.isMonitoring ? localizer.stopWatcher : localizer.startWatcher,
+                        systemImage: model.isMonitoring ? "eye.slash" : "eye",
+                        action: model.toggleMonitoring
+                    )
+                    .disabled(model.rootPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || model.isBusy)
+                } label: {
+                    Label(localizer.actions, systemImage: "ellipsis.circle")
                 }
-
-                ToolbarActionButton(
-                    title: localizer.updateWorkingCopy,
-                    symbol: "arrow.down.circle",
-                    isEnabled: model.canUpdateWorkingCopy
-                ) {
-                    model.updateWorkingCopy()
-                }
-
-                if !compact {
-                    ToolbarActionButton(
-                        title: localizer.switchWorkingCopy,
-                        symbol: "arrow.triangle.branch",
-                        isEnabled: model.canUpdateWorkingCopy
-                    ) {
-                        model.switchWorkingCopy()
-                    }
-
-                    ToolbarActionButton(
-                        title: localizer.relocateWorkingCopy,
-                        symbol: "point.topleft.down.curvedto.point.bottomright.up",
-                        isEnabled: model.canUpdateWorkingCopy
-                    ) {
-                        model.relocateWorkingCopy()
-                    }
-
-                    ToolbarActionButton(
-                        title: localizer.cleanupWorkingCopy,
-                        symbol: "wrench.and.screwdriver",
-                        isEnabled: model.canCleanupWorkingCopy
-                    ) {
-                        model.cleanupWorkingCopy()
-                    }
-
-                    ToolbarActionButton(
-                        title: model.isMonitoring ? localizer.stopWatcher : localizer.startWatcher,
-                        symbol: model.isMonitoring ? "eye.slash" : "eye",
-                        isEnabled: !model.rootPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !model.isBusy
-                    ) {
-                        model.toggleMonitoring()
-                    }
-                }
-
-                ToolbarActionButton(
-                    title: localizer.selectActionable,
-                    symbol: "checkmark.square",
-                    isEnabled: !model.entries.isEmpty
-                ) {
-                    model.selectAllActionable()
-                }
-
-                ToolbarActionButton(
-                    title: localizer.clearSelection,
-                    symbol: "eraser",
-                    isEnabled: !model.selectedPaths.isEmpty
-                ) {
-                    model.clearSelection()
-                }
-
-                ToolbarActionButton(
-                    title: localizer.revertSelected,
-                    symbol: "arrow.uturn.backward.circle",
-                    isEnabled: model.canRevertSelected
-                ) {
-                    model.revertSelected()
-                }
-
-                ToolbarActionButton(
-                    title: localizer.resolveSelected,
-                    symbol: "checkmark.circle",
-                    isEnabled: model.canResolveSelected
-                ) {
-                    model.resolveSelected()
-                }
+                .fixedSize()
             }
         }
-        .frame(maxWidth: compact ? .infinity : nil, alignment: .leading)
+    }
+
+    private var primaryActions: some View {
+        HStack(spacing: 8) {
+            ToolbarActionButton(
+                title: localizer.checkoutWorkingCopy,
+                symbol: "square.and.arrow.down",
+                isEnabled: !model.isBusy,
+                action: model.checkoutWorkingCopy
+            )
+            ToolbarActionButton(
+                title: localizer.refreshSnapshot,
+                symbol: "arrow.clockwise",
+                isEnabled: model.canRefresh
+            ) {
+                model.refreshSnapshot(forceFullRefresh: true)
+            }
+            ToolbarActionButton(
+                title: localizer.updateWorkingCopy,
+                symbol: "arrow.down.circle",
+                isEnabled: model.canUpdateWorkingCopy,
+                action: model.updateWorkingCopy
+            )
+            ToolbarActionButton(
+                title: localizer.selectActionable,
+                symbol: "checkmark.square",
+                isEnabled: !model.entries.isEmpty,
+                action: model.selectAllActionable
+            )
+        }
+        .fixedSize()
     }
 
     private var languagePicker: some View {
@@ -1571,7 +1546,7 @@ struct WorkbenchRootView: View {
 
     // MARK: - Diff Preview Panel
 
-    private func diffPreviewPanel() -> some View {
+    private func diffPreviewPanel(inSheet: Bool = false) -> some View {
         CommitPanel(
             title: localizer.diffPreviewTitle,
             headerTrailing: {
@@ -1582,7 +1557,14 @@ struct WorkbenchRootView: View {
                         InlineCapsule(text: "r\(entry.revision)", tint: CommitPalette.accent)
                     }
 
-                    panelCollapseButton(for: .diffPreview)
+                    if inSheet {
+                        Button(localizer.closeDiff) {
+                            model.isDiffSheetPresented = false
+                        }
+                        .keyboardShortcut(.cancelAction)
+                    } else {
+                        panelCollapseButton(for: .diffPreview)
+                    }
                 }
             }
         ) {

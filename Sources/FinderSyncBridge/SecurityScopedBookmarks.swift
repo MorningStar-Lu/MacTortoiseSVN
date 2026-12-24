@@ -1,3 +1,4 @@
+import CoreTypes
 import Foundation
 
 public final class MacSVNSecurityScopedAccess: @unchecked Sendable {
@@ -125,7 +126,7 @@ public struct MacSVNSecurityScopedBookmarkStore: Sendable {
 
     private func loadRecords() -> [SecurityScopedBookmarkRecord] {
         if
-            let sharedDefaults = UserDefaults(suiteName: MacSVNLanguageStore.appGroupSuiteName),
+            let sharedDefaults = MacSVNLanguageStore.groupDefaults,
             let data = sharedDefaults.data(forKey: Self.userDefaultsKey),
             let records = try? JSONDecoder().decode([SecurityScopedBookmarkRecord].self, from: data)
         {
@@ -145,7 +146,7 @@ public struct MacSVNSecurityScopedBookmarkStore: Sendable {
 
     private func persist(_ records: [SecurityScopedBookmarkRecord]) {
         if
-            let sharedDefaults = UserDefaults(suiteName: MacSVNLanguageStore.appGroupSuiteName),
+            let sharedDefaults = MacSVNLanguageStore.groupDefaults,
             let data = try? JSONEncoder().encode(records)
         {
             sharedDefaults.set(data, forKey: Self.userDefaultsKey)
@@ -171,7 +172,6 @@ public struct MacSVNSecurityScopedBookmarkStore: Sendable {
     }
 
     private var storageURL: URL? {
-        macSVNSharedAppSupportDirectory()?
-            .appending(path: "security-scoped-bookmarks.json")
+        MacSVNStorage.applicationDirectory.appending(path: "security-scoped-bookmarks.json")
     }
 }

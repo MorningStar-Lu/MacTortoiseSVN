@@ -29,7 +29,7 @@ public struct WorkingCopyFileSystemEvent: Sendable, Hashable, Codable {
     }
 }
 
-public protocol WorkingCopyEventHandling: Sendable {
+public protocol WorkingCopyEventHandling: AnyObject, Sendable {
     func handle(event: WorkingCopyFileSystemEvent) async
 }
 
@@ -92,29 +92,14 @@ public struct StatusServiceConfiguration: Sendable, Hashable, Codable {
         )
     }
 
-    static let appGroupIdentifier = "group.com.morningstar.MacTortoiseSVN"
-
     public static func defaultDatabaseURL(for repositoryRoot: String) -> URL {
-        let fileManager = FileManager.default
-        // The app group container is the only location readable by the main app,
-        // the XPC service, and the sandboxed FinderSync extension alike.
-        let baseDirectory = fileManager.containerURL(
-            forSecurityApplicationGroupIdentifier: appGroupIdentifier
-        )
-        ?? fileManager.urls(
-            for: .applicationSupportDirectory,
-            in: .userDomainMask
-        ).first
-        ?? URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
-
         let standardizedRoot = URL(fileURLWithPath: repositoryRoot).standardizedFileURL.path
         let rootName = URL(fileURLWithPath: standardizedRoot).lastPathComponent
         let prefix = sanitizedCacheFilePrefix(rootName.isEmpty ? "repository" : rootName)
         let hash = SHA256.hash(data: Data(standardizedRoot.utf8))
             .map { String(format: "%02x", $0) }
             .joined()
-        return baseDirectory
-            .appending(path: "MacTortoiseSVN")
+        return MacSVNStorage.finderDirectory
             .appending(path: "StatusCache")
             .appending(path: "\(prefix)-\(hash).sqlite3")
     }
@@ -130,11 +115,16 @@ public struct StatusServiceConfiguration: Sendable, Hashable, Codable {
 }
 
 public actor StatusServiceHost: WorkingCopyEventHandling {
+    public static let snapshotDidChange = Notification.Name("com.morningstar.MacTortoiseSVN.snapshotDidChange")
     public let configuration: StatusServiceConfiguration
 
     private let center: StatusCenter
     private let store: SQLiteStatusCacheStore
     private let watcher: any WorkingCopyEventWatching
+    private var scheduledRefreshes: [String: Task<Void, Never>] = [:]
+    private var activeRefreshes: [String: Task<BadgeSnapshot, Error>] = [:]
+    private var badgeEntryLimit: Int
+    private var monitoredRoots: Set<String> = []
 
     public init(
         configuration: StatusServiceConfiguration,
@@ -160,6 +150,7 @@ public actor StatusServiceHost: WorkingCopyEventHandling {
         watcher: any WorkingCopyEventWatching = NoOpWorkingCopyWatcher()
     ) {
         self.configuration = configuration
+        self.badgeEntryLimit = configuration.statusCenterConfiguration.badgeEntryLimit
         self.center = StatusCenter(
             client: client,
             configuration: configuration.statusCenterConfiguration
@@ -172,11 +163,14 @@ public actor StatusServiceHost: WorkingCopyEventHandling {
         let resolvedRoot = rootPath ?? configuration.repositoryRoot
         await watcher.setEventHandler(self)
         try await watcher.startMonitoring(rootPath: resolvedRoot)
+        monitoredRoots.insert(resolvedRoot)
         try await store.scheduleFullRefresh(rootPath: resolvedRoot)
     }
 
     public func stopMonitoring(rootPath: String? = nil) async throws {
         let resolvedRoot = rootPath ?? configuration.repositoryRoot
+        monitoredRoots.remove(resolvedRoot)
+        scheduledRefreshes.removeValue(forKey: resolvedRoot)?.cancel()
         try await watcher.stopMonitoring(rootPath: resolvedRoot)
     }
 
@@ -209,32 +203,71 @@ public actor StatusServiceHost: WorkingCopyEventHandling {
                 }
                 try await markDirty(rootPath: event.rootPath, paths: filteredPaths)
             }
+            scheduleRefresh(for: event.rootPath)
         } catch {
             // Keep the event path resilient; the service can recover on the next refresh cycle.
         }
     }
 
+    private func scheduleRefresh(for rootPath: String) {
+        guard monitoredRoots.contains(rootPath), scheduledRefreshes[rootPath] == nil else { return }
+        let delay = configuration.statusCenterConfiguration.fullRefreshDebounceSeconds
+        scheduledRefreshes[rootPath] = Task { [weak self] in
+            do {
+                try await Task.sleep(for: .seconds(delay))
+                try Task.checkCancellation()
+                await self?.refreshScheduledRoot(rootPath)
+            } catch {
+                return
+            }
+        }
+    }
+
+    private func refreshScheduledRoot(_ rootPath: String) async {
+        guard !Task.isCancelled, monitoredRoots.contains(rootPath) else { return }
+        scheduledRefreshes[rootPath] = nil
+        // A failed scan leaves its dirty state for the next event or manual refresh.
+        _ = try? await refreshIfNeeded(rootPath: rootPath)
+    }
+
     @discardableResult
     public func refresh(
         rootPath: String,
-        forceFullRefresh: Bool = false
+        forceFullRefresh: Bool = false,
+        badgeEntryLimit: Int? = nil
     ) async throws -> BadgeSnapshot {
-        if forceFullRefresh {
+        // A bundled XPC host outlives the settings change. Keep the new limit for watcher refreshes too.
+        let previousLimit = self.badgeEntryLimit
+        if let badgeEntryLimit {
+            self.badgeEntryLimit = min(max(badgeEntryLimit, 256), 50_000)
+        }
+        if forceFullRefresh || previousLimit != self.badgeEntryLimit {
             try await store.scheduleFullRefresh(rootPath: rootPath)
         }
 
-        let dirtyState = try await store.loadDirtyState(for: rootPath)
-        let shouldRunFullRefresh = forceFullRefresh || dirtyState?.requiresFullRefresh == true
-        let changedPaths = shouldRunFullRefresh ? [] : (dirtyState?.paths ?? [])
+        while let active = activeRefreshes[rootPath] {
+            let snapshot = try await active.value
+            if try await store.loadDirtyState(for: rootPath) == nil { return snapshot }
+        }
 
-        let snapshot = try await center.warmStatusIndex(
-            for: rootPath,
-            changedPaths: changedPaths,
-            context: .background
-        )
-        try await store.save(snapshot: snapshot)
-        try await store.clearDirtyState(for: rootPath)
-        return snapshot
+        let task = Task {
+            defer { activeRefreshes[rootPath] = nil }
+            let scanStart = Date()
+            let dirtyState = try await store.loadDirtyState(for: rootPath)
+            let snapshot = try await center.warmStatusIndex(
+                for: rootPath,
+                changedPaths: dirtyState?.paths ?? [],
+                badgeEntryLimit: self.badgeEntryLimit,
+                context: .background
+            )
+            try await store.save(snapshot: snapshot, clearingChangesThrough: scanStart)
+            DistributedNotificationCenter.default().postNotificationName(
+                Self.snapshotDidChange, object: nil, userInfo: nil, deliverImmediately: true
+            )
+            return snapshot
+        }
+        activeRefreshes[rootPath] = task
+        return try await task.value
     }
 
     public func refreshIfNeeded(rootPath: String) async throws -> BadgeSnapshot {
@@ -276,6 +309,8 @@ public actor StatusServiceHost: WorkingCopyEventHandling {
     }
 
     public func evict(rootPath: String) async throws {
+        scheduledRefreshes.removeValue(forKey: rootPath)?.cancel()
+        _ = await activeRefreshes[rootPath]?.result
         await center.evict(rootPath: rootPath)
         try await store.deleteSnapshot(for: rootPath)
         try await store.clearDirtyState(for: rootPath)

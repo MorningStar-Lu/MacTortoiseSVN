@@ -48,7 +48,7 @@ public actor SQLiteStatusCacheStore {
         self.connection = SQLiteConnection(handle: database)
     }
 
-    public func save(snapshot: BadgeSnapshot) throws {
+    public func save(snapshot: BadgeSnapshot, clearingChangesThrough scanStart: Date? = nil) throws {
         try inTransaction {
             try execute(
                 """
@@ -78,6 +78,14 @@ public actor SQLiteStatusCacheStore {
                         .text(path),
                         .text(status.rawValue),
                     ]
+                )
+            }
+            // Events arriving during svn status must survive this transaction.
+            // The foreign key cascades to dirty_paths only for the consumed root.
+            if let scanStart {
+                try execute(
+                    "DELETE FROM dirty_roots WHERE root_path = ? AND updated_at <= ?",
+                    bindings: [.text(snapshot.rootPath), .double(scanStart.timeIntervalSince1970)]
                 )
             }
         }

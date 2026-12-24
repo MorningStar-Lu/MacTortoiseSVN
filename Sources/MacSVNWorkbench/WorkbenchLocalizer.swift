@@ -56,6 +56,49 @@ extension MacSVNLocalizer {
         useChineseWorkbenchText ? "更新工作副本" : "Update Working Copy"
     }
 
+    var connectRepository: String {
+        useChineseWorkbenchText ? "连接仓库…" : "Connect to Repository…"
+    }
+
+    func loginErrorMessage(_ error: SVNLoginError) -> String {
+        switch error {
+        case .unsupportedAddress:
+            return useChineseWorkbenchText
+                ? "请选择使用 HTTPS 地址的工作副本，地址中请勿包含账号或密码。"
+                : "Select an HTTPS working copy with a credential-free repository URL."
+        case .unsupportedPrompt:
+            return useChineseWorkbenchText
+                ? "该仓库需要其他认证方式，请检查 SVN 客户端的认证配置。"
+                : "The server requested another authentication method. Check the SVN client configuration."
+        case .accessNotSaved:
+            return useChineseWorkbenchText
+                ? "本次登录成功，后续操作仍需认证。请检查 SVN 凭据缓存设置，或再次连接并在钥匙串中为内置 svn 选择“始终允许”。"
+                : "Sign-in succeeded for this session only. Check SVN credential caching or reconnect and choose Always Allow for the bundled svn in Keychain."
+        case .failed:
+            return useChineseWorkbenchText
+                ? "无法读取远程版本。请检查仓库地址、SVN 账号和访问权限。"
+                : "Couldn’t read the remote revision. Check the repository URL, SVN account and access permissions."
+        }
+    }
+
+    func connectionFailureMessage(_ failure: SVNConnectionFailure) -> String {
+        let server = failure.endpoint ?? (useChineseWorkbenchText ? "SVN 服务器" : "the SVN server")
+        switch failure.reason {
+        case .tls:
+            return useChineseWorkbenchText
+                ? "与 \(server) 的 TLS 握手失败（E120171）。请检查服务器地址、端口和代理设置。"
+                : "TLS handshake with \(server) failed (E120171). Check the address, port and proxy settings."
+        case .certificate:
+            return useChineseWorkbenchText
+                ? "\(server) 的证书校验失败（E230001）。请通过“操作 → 连接仓库”核对证书指纹。"
+                : "Certificate verification failed for \(server) (E230001). Use Actions → Connect to Repository to review the fingerprint."
+        case .authentication:
+            return useChineseWorkbenchText
+                ? "\(server) 身份验证失败（E215004）。请通过“操作 → 连接仓库”授权钥匙串或登录 SVN。"
+                : "Authentication failed for \(server) (E215004). Use Actions → Connect to Repository to allow Keychain access or sign in."
+        }
+    }
+
     var cleanupWorkingCopy: String {
         useChineseWorkbenchText ? "清理工作副本" : "Cleanup Working Copy"
     }
@@ -875,6 +918,10 @@ extension MacSVNLocalizer {
 
     var contextResolve: String {
         useChineseWorkbenchText ? "标记为已解决" : "Mark Resolved"
+    }
+
+    var closeDiff: String {
+        useChineseWorkbenchText ? "关闭" : "Close"
     }
 
     var contextShowDiff: String {

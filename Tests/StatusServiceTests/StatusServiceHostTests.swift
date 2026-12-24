@@ -2,7 +2,7 @@
 import CoreTypes
 import Foundation
 import SVNCore
-import XCTest
+import Testing
 
 private actor MockStatusClient: SVNClient {
     private let items: [WorkingCopyItem]
@@ -97,8 +97,8 @@ private actor MockWatcher: WorkingCopyEventWatching {
     }
 }
 
-final class StatusServiceHostTests: XCTestCase {
-    func testSQLiteStorePersistsSnapshotsAndDirtyState() async throws {
+struct StatusServiceHostTests {
+    @Test func testSQLiteStorePersistsSnapshotsAndDirtyState() async throws {
         let store = try SQLiteStatusCacheStore(databaseURL: temporaryDatabaseURL())
         let snapshot = BadgeSnapshot(
             rootPath: "/repo",
@@ -115,12 +115,12 @@ final class StatusServiceHostTests: XCTestCase {
         let loadedSnapshot = try await store.loadSnapshot(for: "/repo")
         let dirtyState = try await store.loadDirtyState(for: "/repo")
 
-        XCTAssertEqual(loadedSnapshot, snapshot)
-        XCTAssertEqual(dirtyState?.paths, ["/repo/README.md", "/repo/notes.txt"])
-        XCTAssertEqual(dirtyState?.requiresFullRefresh, false)
+        #expect(loadedSnapshot == snapshot)
+        #expect(dirtyState?.paths == ["/repo/README.md", "/repo/notes.txt"])
+        #expect(dirtyState?.requiresFullRefresh == false)
     }
 
-    func testSQLiteStoreReadOnlyModeLoadsExistingSnapshotsButCannotWrite() async throws {
+    @Test func testSQLiteStoreReadOnlyModeLoadsExistingSnapshotsButCannotWrite() async throws {
         let databaseURL = temporaryDatabaseURL()
         let writableStore = try SQLiteStatusCacheStore(databaseURL: databaseURL)
         let snapshot = BadgeSnapshot(
@@ -133,35 +133,46 @@ final class StatusServiceHostTests: XCTestCase {
         let readOnlyStore = try SQLiteStatusCacheStore(databaseURL: databaseURL, readOnly: true)
         let loadedSnapshot = try await readOnlyStore.loadSnapshot(for: "/repo")
 
-        XCTAssertEqual(loadedSnapshot, snapshot)
+        #expect(loadedSnapshot == snapshot)
         do {
             try await readOnlyStore.save(snapshot: snapshot)
-            XCTFail("Read-only SQLite store should reject writes.")
+            Issue.record("Read-only SQLite store should reject writes.")
         } catch {
-            XCTAssertNotNil(error as? SQLiteStatusCacheError)
+            #expect(error is SQLiteStatusCacheError)
         }
     }
 
-    func testSQLiteStoreReadOnlyModeDoesNotCreateMissingDatabase() {
-        let databaseURL = temporaryDatabaseURL()
-
-        XCTAssertThrowsError(try SQLiteStatusCacheStore(databaseURL: databaseURL, readOnly: true))
-        XCTAssertFalse(FileManager.default.fileExists(atPath: databaseURL.path))
+    @Test func testSavingSnapshotPreservesChangesDuringScan() async throws {
+        let store = try SQLiteStatusCacheStore(databaseURL: temporaryDatabaseURL())
+        let snapshot = BadgeSnapshot(rootPath: "/repo", generatedAt: Date(), entries: [:])
+        try await store.markDirty(rootPath: "/repo", paths: ["/repo/changed.txt"])
+        try await store.save(snapshot: snapshot, clearingChangesThrough: Date.distantPast)
+        let pending = try await store.loadDirtyState(for: "/repo")
+        #expect(pending?.paths == ["/repo/changed.txt"])
     }
 
-    func testDefaultDatabaseURLUsesStableHashFilename() {
+    @Test func testSQLiteStoreReadOnlyModeDoesNotCreateMissingDatabase() {
+        let databaseURL = temporaryDatabaseURL()
+
+        #expect(throws: SQLiteStatusCacheError.self) {
+            try SQLiteStatusCacheStore(databaseURL: databaseURL, readOnly: true)
+        }
+        #expect(!FileManager.default.fileExists(atPath: databaseURL.path))
+    }
+
+    @Test func testDefaultDatabaseURLUsesStableHashFilename() {
         let firstCollisionCandidate = StatusServiceConfiguration.defaultDatabaseURL(for: "/tmp/a_b")
         let secondCollisionCandidate = StatusServiceConfiguration.defaultDatabaseURL(for: "/tmp/a/b")
         let standardizedFirst = StatusServiceConfiguration.defaultDatabaseURL(for: "/tmp/project/../project")
         let standardizedSecond = StatusServiceConfiguration.defaultDatabaseURL(for: "/tmp/project")
 
-        XCTAssertNotEqual(firstCollisionCandidate.lastPathComponent, secondCollisionCandidate.lastPathComponent)
-        XCTAssertEqual(standardizedFirst.lastPathComponent, standardizedSecond.lastPathComponent)
-        XCTAssertLessThan(firstCollisionCandidate.lastPathComponent.count, 255)
-        XCTAssertTrue(firstCollisionCandidate.lastPathComponent.hasSuffix(".sqlite3"))
+        #expect(firstCollisionCandidate.lastPathComponent != secondCollisionCandidate.lastPathComponent)
+        #expect(standardizedFirst.lastPathComponent == standardizedSecond.lastPathComponent)
+        #expect(firstCollisionCandidate.lastPathComponent.count < 255)
+        #expect(firstCollisionCandidate.lastPathComponent.hasSuffix(".sqlite3"))
     }
 
-    func testStatusServicePromotesLargeDirtySetsToFullRefresh() async throws {
+    @Test func testStatusServicePromotesLargeDirtySetsToFullRefresh() async throws {
         let store = try SQLiteStatusCacheStore(databaseURL: temporaryDatabaseURL())
         let client = MockStatusClient(
             items: [
@@ -183,12 +194,32 @@ final class StatusServiceHostTests: XCTestCase {
 
         let pendingRoots = try await host.pendingRefreshRoots()
 
-        XCTAssertEqual(pendingRoots.count, 1)
-        XCTAssertTrue(pendingRoots[0].requiresFullRefresh)
-        XCTAssertTrue(pendingRoots[0].paths.isEmpty)
+        #expect(pendingRoots.count == 1)
+        #expect(pendingRoots[0].requiresFullRefresh)
+        #expect(pendingRoots[0].paths.isEmpty)
     }
 
-    func testRefreshStoresSnapshotAndClearsDirtyState() async throws {
+    @Test func testWorkbenchBadgeLimitAppliesToSubsequentWatcherRefreshes() async throws {
+        let items = (0..<300).map {
+            WorkingCopyItem(path: "/repo/\($0)", isDirectory: false, status: .normal)
+        }
+        let databaseURL = temporaryDatabaseURL()
+        let host = StatusServiceHost(
+            configuration: .development(repositoryRoot: "/repo", databaseURL: databaseURL),
+            client: MockStatusClient(items: items),
+            store: try SQLiteStatusCacheStore(databaseURL: databaseURL)
+        )
+        let processor = StatusServiceCommandProcessor(host: host)
+        let small = await processor.handle(StatusServiceRequest(method: .refresh, badgeEntryLimit: 256))
+        #expect(small.snapshot?.entries.count == 256)
+        try await host.markDirty(rootPath: "/repo", paths: ["/repo/1"])
+        let watched = try await host.refreshIfNeeded(rootPath: "/repo")
+        #expect(watched.entries.count == 256)
+        let larger = await processor.handle(StatusServiceRequest(method: .refresh, badgeEntryLimit: 512))
+        #expect(larger.snapshot?.entries.count == 300)
+    }
+
+    @Test func testRefreshStoresSnapshotAndClearsDirtyState() async throws {
         let store = try SQLiteStatusCacheStore(databaseURL: temporaryDatabaseURL())
         let client = MockStatusClient(
             items: [
@@ -218,15 +249,15 @@ final class StatusServiceHostTests: XCTestCase {
         let pendingRoots = try await host.pendingRefreshRoots()
         let requests = await client.statusRequests()
 
-        XCTAssertEqual(snapshot.entries["/repo/README.md"], .modified)
-        XCTAssertEqual(snapshot.entries["/repo/project.xcodeproj"], .modified)
-        XCTAssertEqual(cachedSnapshot, snapshot)
-        XCTAssertTrue(pendingRoots.isEmpty)
-        XCTAssertEqual(requests.count, 1)
-        XCTAssertTrue(requests[0].includeUnversioned)
+        #expect(snapshot.entries["/repo/README.md"] == .modified)
+        #expect(snapshot.entries["/repo/project.xcodeproj"] == .modified)
+        #expect(cachedSnapshot == snapshot)
+        #expect(pendingRoots.isEmpty)
+        #expect(requests.count == 1)
+        #expect(requests[0].includeUnversioned)
     }
 
-    func testStartMonitoringRegistersWatcherAndWatcherEventsBecomeDirtyRoots() async throws {
+    @Test func testStartMonitoringRegistersWatcherAndWatcherEventsBecomeDirtyRoots() async throws {
         let store = try SQLiteStatusCacheStore(databaseURL: temporaryDatabaseURL())
         let client = MockStatusClient(
             items: [
@@ -254,14 +285,24 @@ final class StatusServiceHostTests: XCTestCase {
         let pendingRoots = try await host.pendingRefreshRoots()
         let startedRoots = await watcher.rootsStarted()
 
-        XCTAssertEqual(startedRoots, ["/repo"])
-        XCTAssertEqual(pendingRoots.count, 1)
-        XCTAssertEqual(pendingRoots[0].rootPath, "/repo")
-        XCTAssertFalse(pendingRoots[0].requiresFullRefresh)
-        XCTAssertEqual(pendingRoots[0].paths, ["/repo/src/main.swift"])
+        #expect(startedRoots == ["/repo"])
+        #expect(pendingRoots.count == 1)
+        #expect(pendingRoots[0].rootPath == "/repo")
+        #expect(!pendingRoots[0].requiresFullRefresh)
+        #expect(pendingRoots[0].paths == ["/repo/src/main.swift"])
+
+        for _ in 0..<50 {
+            if try await host.pendingRefreshRoots().isEmpty { break }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        let afterRefresh = try await host.pendingRefreshRoots()
+        let requests = await client.statusRequests()
+        #expect(afterRefresh.isEmpty)
+        #expect(requests.count == 2)
+        try await host.stopMonitoring()
     }
 
-    func testFullRefreshWatcherEventSchedulesFullRefresh() async throws {
+    @Test func testFullRefreshWatcherEventSchedulesFullRefresh() async throws {
         let store = try SQLiteStatusCacheStore(databaseURL: temporaryDatabaseURL())
         let client = MockStatusClient(items: [])
         let watcher = MockWatcher()
@@ -284,9 +325,9 @@ final class StatusServiceHostTests: XCTestCase {
 
         let pendingRoots = try await host.pendingRefreshRoots()
 
-        XCTAssertEqual(pendingRoots.count, 1)
-        XCTAssertTrue(pendingRoots[0].requiresFullRefresh)
-        XCTAssertTrue(pendingRoots[0].paths.isEmpty)
+        #expect(pendingRoots.count == 1)
+        #expect(pendingRoots[0].requiresFullRefresh)
+        #expect(pendingRoots[0].paths.isEmpty)
     }
 }
 
