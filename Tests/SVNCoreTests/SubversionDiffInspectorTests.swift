@@ -1,8 +1,8 @@
 @testable import SVNCore
-import XCTest
+import Testing
 
-final class SubversionDiffInspectorTests: XCTestCase {
-    func testWorkingCopyDiffReturnsRawDiffTextUsingProvidedWorkingCopyRoot() async throws {
+struct SubversionDiffInspectorTests {
+    @Test func testWorkingCopyDiffReturnsRawDiffTextUsingProvidedWorkingCopyRoot() async throws {
         let diff = """
         Index: README.md
         ===================================================================
@@ -26,15 +26,15 @@ final class SubversionDiffInspectorTests: XCTestCase {
         )
         let requests = await runner.requests()
 
-        XCTAssertEqual(preview.targetPath, "/repo/project/README.md")
-        XCTAssertEqual(preview.rawText, diff)
-        XCTAssertFalse(preview.isEmpty)
-        XCTAssertEqual(requests.count, 1)
-        XCTAssertEqual(requests[0].arguments, ["diff", "--", "/repo/project/README.md"])
-        XCTAssertEqual(requests[0].workingDirectory, "/repo/project")
+        #expect(preview.targetPath == "/repo/project/README.md")
+        #expect(preview.rawText == diff)
+        #expect(!preview.isEmpty)
+        #expect(requests.count == 1)
+        #expect(requests[0].arguments == ["diff", "--", "/repo/project/README.md"])
+        #expect(requests[0].workingDirectory == "/repo/project")
     }
 
-    func testWorkingCopyDiffFallsBackToParentDirectoryWhenRootIsNotProvided() async throws {
+    @Test func testWorkingCopyDiffFallsBackToParentDirectoryWhenRootIsNotProvided() async throws {
         let runner = RecordingSubversionRunner(
             results: [
                 SubversionCLIInvocationResult(stdout: "", stderr: "", exitCode: 0),
@@ -48,12 +48,12 @@ final class SubversionDiffInspectorTests: XCTestCase {
         )
         let requests = await runner.requests()
 
-        XCTAssertTrue(preview.isEmpty)
-        XCTAssertEqual(requests.count, 1)
-        XCTAssertEqual(requests[0].workingDirectory, "/repo/project/Docs")
+        #expect(preview.isEmpty)
+        #expect(requests.count == 1)
+        #expect(requests[0].workingDirectory == "/repo/project/Docs")
     }
 
-    func testWorkingCopyDiffThrowsCommandFailureForSVNError() async throws {
+    @Test func testWorkingCopyDiffThrowsCommandFailureForSVNError() async throws {
         let runner = RecordingSubversionRunner(
             results: [
                 SubversionCLIInvocationResult(
@@ -71,10 +71,10 @@ final class SubversionDiffInspectorTests: XCTestCase {
                 workingCopyRoot: "/repo/project",
                 context: .foreground
             )
-            XCTFail("Expected workingCopyDiff to throw.")
+            Issue.record("Expected workingCopyDiff to throw.")
         } catch let error as SubversionDiffInspectorError {
-            XCTAssertEqual(
-                error,
+            #expect(
+                error ==
                 .commandFailed(
                     arguments: ["diff", "--", "/repo/project/README.md"],
                     exitCode: 1,
@@ -84,7 +84,7 @@ final class SubversionDiffInspectorTests: XCTestCase {
         }
     }
 
-    func testRevisionDiffUsesChangeRevisionInvocation() async throws {
+    @Test func testRevisionDiffUsesChangeRevisionInvocation() async throws {
         let diff = """
         Index: README.md
         ===================================================================
@@ -108,10 +108,10 @@ final class SubversionDiffInspectorTests: XCTestCase {
         )
         let requests = await runner.requests()
 
-        XCTAssertEqual(preview.targetPath, "r13")
-        XCTAssertEqual(preview.rawText, diff)
-        XCTAssertEqual(requests.count, 1)
-        XCTAssertEqual(requests[0].arguments, ["diff", "-c", "13", "--", "/repo/project"])
-        XCTAssertEqual(requests[0].workingDirectory, "/repo/project")
+        #expect(preview.targetPath == "r13")
+        #expect(preview.rawText == diff)
+        #expect(requests.count == 1)
+        #expect(requests[0].arguments == ["diff", "-c", "13", "--", "/repo/project"])
+        #expect(requests[0].workingDirectory == "/repo/project")
     }
 }

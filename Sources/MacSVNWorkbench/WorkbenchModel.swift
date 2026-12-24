@@ -115,6 +115,7 @@ final class WorkbenchModel: NSObject, ObservableObject {
     @Published private(set) var selectedHistoryRevision: Int64?
     @Published private(set) var selectedHistoryEntryDetail: SVNHistoryEntryDetail?
     @Published private(set) var isLoadingHistoryDetail = false
+    @Published var isDiffSheetPresented = false
     @Published var preferredDiffPreviewMode: DiffPreviewMode = .workingCopy
     @Published private(set) var selectedDiffText: String?
     @Published private(set) var isLoadingDiffPreview = false
@@ -160,7 +161,6 @@ final class WorkbenchModel: NSObject, ObservableObject {
     }
     @Published var maxConcurrentOperations: Int {
         didSet {
-            maxConcurrentOperations = min(max(maxConcurrentOperations, 1), 8)
             guard oldValue != maxConcurrentOperations else { return }
             resetConfiguredServicesForPreferenceChange()
             savePresentationPreferences()
@@ -168,7 +168,6 @@ final class WorkbenchModel: NSObject, ObservableObject {
     }
     @Published var badgeEntryLimit: Int {
         didSet {
-            badgeEntryLimit = min(max(badgeEntryLimit, 256), 50000)
             guard oldValue != badgeEntryLimit else { return }
             resetConfiguredServicesForPreferenceChange()
             savePresentationPreferences()
@@ -176,7 +175,6 @@ final class WorkbenchModel: NSObject, ObservableObject {
     }
     @Published var maxIncrementalDirtyPaths: Int {
         didSet {
-            maxIncrementalDirtyPaths = min(max(maxIncrementalDirtyPaths, 16), 4096)
             guard oldValue != maxIncrementalDirtyPaths else { return }
             resetConfiguredServicesForPreferenceChange()
             savePresentationPreferences()
@@ -270,9 +268,10 @@ final class WorkbenchModel: NSObject, ObservableObject {
 
     override init() {
         let initialCommand = MacSVNWorkbenchCommandStore().loadCommand()
-        let initialRoot = initialCommand?.rootPath
-            ?? CommandLine.arguments.dropFirst().first
-            ?? ""
+        let pathArgument = CommandLine.arguments.dropFirst().first.flatMap { argument in
+            argument.hasPrefix("-") ? nil : Self.standardizedPath(argument)
+        }
+        let initialRoot = initialCommand?.rootPath ?? pathArgument ?? ""
         let initialLanguage = MacSVNLanguageStore().loadLanguage()
         let initialPresentationPreferences = WorkbenchPresentationPreferencesStore().load()
         self.rootPath = initialRoot
@@ -281,9 +280,11 @@ final class WorkbenchModel: NSObject, ObservableObject {
         self.hideDiffPreviewInCompactWindow = initialPresentationPreferences.hideDiffPreviewInCompactWindow
         self.backendMode = initialPresentationPreferences.backendMode
         self.preserveModificationTimes = initialPresentationPreferences.preserveModificationTimes
-        self.maxConcurrentOperations = initialPresentationPreferences.maxConcurrentOperations
-        self.badgeEntryLimit = initialPresentationPreferences.badgeEntryLimit
-        self.maxIncrementalDirtyPaths = initialPresentationPreferences.maxIncrementalDirtyPaths
+        // The steppers enforce these bounds on edits. Reassigning an @Published
+        // property inside its own didSet would recursively invoke the setter.
+        self.maxConcurrentOperations = min(max(initialPresentationPreferences.maxConcurrentOperations, 1), 8)
+        self.badgeEntryLimit = min(max(initialPresentationPreferences.badgeEntryLimit, 256), 50_000)
+        self.maxIncrementalDirtyPaths = min(max(initialPresentationPreferences.maxIncrementalDirtyPaths, 16), 4096)
         self.selectedExternalDiffToolID = initialPresentationPreferences.selectedExternalDiffToolID
         self.visibilityPrefs = initialPresentationPreferences
         self.isSidebarVisible = initialPresentationPreferences.showSidebar
@@ -306,7 +307,8 @@ final class WorkbenchModel: NSObject, ObservableObject {
             self,
             selector: #selector(handleWorkbenchCommandDidChange(_:)),
             name: MacSVNWorkbenchCommandStore.distributedNotificationName,
-            object: nil
+            object: nil,
+            suspensionBehavior: .deliverImmediately
         )
         NotificationCenter.default.addObserver(
             self,
@@ -325,8 +327,7 @@ final class WorkbenchModel: NSObject, ObservableObject {
             )
         }
 
-        if initialCommand?.rootPath != nil {
-            broadcastCurrentMonitoredRoot()
+        if !initialRoot.isEmpty {
             requestRefresh(forceFullRefresh: true)
         }
 
@@ -516,6 +517,7 @@ final class WorkbenchModel: NSObject, ObservableObject {
             securityScopedBookmarkStore.saveBookmark(for: url)
             rootPath = url.standardizedFileURL.path
             broadcastCurrentMonitoredRoot()
+            requestRefresh(forceFullRefresh: true)
         }
     }
 
@@ -729,6 +731,36 @@ final class WorkbenchModel: NSObject, ObservableObject {
     func updateWorkingCopy() {
         Task {
             await performUpdateWorkingCopy()
+        }
+    }
+
+    func connectRepository() {
+        guard !isBusy, let root = currentUpdateActivityKey else { return }
+        isRunningWorkspaceOperation = true
+        Task {
+            defer { isRunningWorkspaceOperation = false }
+            do {
+                let summary = try await SubversionRepositoryInspector().summary(at: root, context: .foreground)
+                guard isCurrentRoot(root) else { return }
+                let dialog = RepositoryLoginDialog(language: language)
+                let revision = try await dialog.connect(to: summary.repositoryURL)
+                guard isCurrentRoot(root) else { return }
+                lastError = nil
+                if case .failed = updateActivity?.state {
+                    updateActivitiesByRoot.removeValue(forKey: root)
+                }
+                dialog.showSuccess(revision: revision)
+                await refreshRepositoryInsightsIfCurrent(rootPath: root)
+            } catch is CancellationError {
+                return
+            } catch {
+                guard isCurrentRoot(root) else { return }
+                let alert = NSAlert()
+                alert.alertStyle = .warning
+                alert.messageText = language == .simplifiedChinese ? "连接仓库失败" : "Couldn’t Connect to Repository"
+                alert.informativeText = localizedErrorMessage(for: error)
+                alert.runModal()
+            }
         }
     }
 
@@ -1195,6 +1227,7 @@ final class WorkbenchModel: NSObject, ObservableObject {
         }
         selectedPaths = [path]
         preferredDiffPreviewMode = .workingCopy
+        isDiffSheetPresented = true
         refreshDiffPreview(forceReload: true)
     }
 
@@ -1612,7 +1645,7 @@ final class WorkbenchModel: NSObject, ObservableObject {
 
         isRefreshing = true
         lastError = nil
-        var shouldPerformFinderUpdateAfterRefresh = false
+        var deferredFinderCommand: FinderMenuCommand?
         diagnosticLog(
             "performRefresh start root=\(normalizedRootInput) forceFullRefresh=\(forceFullRefresh) " +
             "pendingCommand=\(pendingWorkbenchCommand?.command.rawValue ?? "nil")"
@@ -1624,11 +1657,10 @@ final class WorkbenchModel: NSObject, ObservableObject {
             queuedRefreshNeedsFullRescan = false
             isRefreshing = false
 
-            if shouldPerformFinderUpdateAfterRefresh {
-                diagnosticLog("performRefresh launching deferred Finder update root=\(normalizedRootInput)")
-                Task { [weak self] in
-                    await self?.performUpdateWorkingCopy()
-                }
+            if deferredFinderCommand == .updateWorkingCopy {
+                Task { [weak self] in await self?.performUpdateWorkingCopy() }
+            } else if deferredFinderCommand == .addSelected {
+                addSelected()
             } else if shouldRunQueuedRefresh {
                 diagnosticLog(
                     "performRefresh draining queued refresh root=\(normalizedRootInput) " +
@@ -1682,7 +1714,7 @@ final class WorkbenchModel: NSObject, ObservableObject {
                     for: appliedCommand,
                     selectedCount: selectedPaths.count
                 )
-                shouldPerformFinderUpdateAfterRefresh = appliedCommand.command == .updateWorkingCopy
+                deferredFinderCommand = appliedCommand.command
             } else {
                 statusNotice = .loadedEntries(
                     entryCount: entries.count,
@@ -2425,7 +2457,8 @@ final class WorkbenchModel: NSObject, ObservableObject {
             statusCenterConfiguration: statusCenterConfiguration
         )
 
-        if runtimePaths.hasBundledStatusService {
+        // A service launched by launchd does not inherit a per-launch SVN override.
+        if runtimePaths.hasBundledStatusService, ProcessInfo.processInfo.environment["MACSVN_SVN_BINARY"] == nil {
             host = nil
             xpcClient = StatusServiceXPCClient()
         } else {
@@ -2445,6 +2478,12 @@ final class WorkbenchModel: NSObject, ObservableObject {
         configuredRootPath = root
         badgeEntryCount = 0
         clearLoadedEntries()
+        do {
+            try await startMonitoring(rootPath: root)
+            isMonitoring = true
+        } catch {
+            diagnosticLog("startMonitoring failed root=\(root) error=\(error.localizedDescription)")
+        }
         return root
     }
 
@@ -2455,7 +2494,8 @@ final class WorkbenchModel: NSObject, ObservableObject {
         if let xpcClient {
             return try await xpcClient.refresh(
                 rootPath: rootPath,
-                forceFullRefresh: forceFullRefresh
+                forceFullRefresh: forceFullRefresh,
+                badgeEntryLimit: badgeEntryLimit
             )
         }
 
@@ -2494,7 +2534,17 @@ final class WorkbenchModel: NSObject, ObservableObject {
     }
 
     private func localizedErrorMessage(for error: Error) -> String {
+        if let failure = SVNConnectionFailure(error: error) {
+            return localizer.connectionFailureMessage(failure)
+        }
+        if let loginError = error as? SVNLoginError {
+            return localizer.loginErrorMessage(loginError)
+        }
         if let workbenchError = error as? WorkbenchError {
+            if case let .operationFailed(stderr) = workbenchError,
+               let failure = SVNConnectionFailure(stderr: stderr) {
+                return localizer.connectionFailureMessage(failure)
+            }
             return workbenchError.localizedText(using: localizer)
         }
 
@@ -3248,7 +3298,7 @@ final class WorkbenchModel: NSObject, ObservableObject {
         var itemsByPath = Dictionary(uniqueKeysWithValues: statusItems.map { ($0.path, $0) })
         var recoveredCount = 0
 
-        for (path, status) in snapshot.entries where itemsByPath[path] == nil {
+        for (path, status) in snapshot.entries where status.isDirty && itemsByPath[path] == nil {
             var isDirectory: ObjCBool = false
             FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory)
             itemsByPath[path] = WorkingCopyItem(
@@ -3290,12 +3340,23 @@ final class WorkbenchModel: NSObject, ObservableObject {
 
         lastHandledWorkbenchCommandID = pendingWorkbenchCommand.id
         self.pendingWorkbenchCommand = nil
-        workbenchCommandStore.clearCommand()
+        workbenchCommandStore.clearCommand(id: pendingWorkbenchCommand.id)
 
         let requestedSelection = selectedPaths(
             matching: pendingWorkbenchCommand.selectedPaths,
             in: entries
         )
+        if pendingWorkbenchCommand.command == .diffSelected {
+            preferredDiffPreviewMode = .workingCopy
+            isDiffSheetPresented = !requestedSelection.isEmpty
+            return requestedSelection
+        }
+        if pendingWorkbenchCommand.command == .addSelected {
+            return requestedSelection.filter { entryByPath[$0]?.status == .unversioned }
+        }
+        if pendingWorkbenchCommand.command == .commitSelected {
+            return requestedSelection.filter { entryByPath[$0]?.canCommit == true }
+        }
         if !requestedSelection.isEmpty {
             return requestedSelection
         }
@@ -3407,37 +3468,18 @@ final class WorkbenchModel: NSObject, ObservableObject {
 
     @objc
     private func handleWorkbenchCommandDidChange(_ notification: Notification) {
-        diagnosticLog("handleWorkbenchCommandDidChange notification")
-        guard let command = ingestPendingWorkbenchCommand(reason: "distributed-notification") else {
-            return
-        }
-        guard command.rootPath != nil else {
-            diagnosticLog("handleWorkbenchCommandDidChange skipped refresh for nil root command")
-            consumePendingWorkbenchCommandWithoutRefresh()
-            return
-        }
-        requestRefresh(forceFullRefresh: true)
+        ingestPendingWorkbenchCommand(reason: "distributed-notification")
     }
 
     @objc
     private func handleAppDidBecomeActive(_ notification: Notification) {
-        diagnosticLog("handleAppDidBecomeActive")
-        _ = ingestPendingWorkbenchCommand(reason: "app-did-become-active")
+        ingestPendingWorkbenchCommand(reason: "app-did-become-active")
     }
 
-    private func ingestPendingWorkbenchCommand(reason: String) -> MacSVNWorkbenchCommand? {
-        guard let command = workbenchCommandStore.loadCommand() else {
-            diagnosticLog("ingestPendingWorkbenchCommand(\(reason)) no command")
-            return nil
-        }
-        guard command.id != pendingWorkbenchCommand?.id else {
-            diagnosticLog("ingestPendingWorkbenchCommand(\(reason)) ignored pending duplicate \(command.id)")
-            return nil
-        }
-        guard command.id != lastHandledWorkbenchCommandID else {
-            diagnosticLog("ingestPendingWorkbenchCommand(\(reason)) ignored handled duplicate \(command.id)")
-            return nil
-        }
+    private func ingestPendingWorkbenchCommand(reason: String) {
+        guard let command = workbenchCommandStore.loadCommand(),
+              command.id != pendingWorkbenchCommand?.id,
+              command.id != lastHandledWorkbenchCommandID else { return }
 
         pendingWorkbenchCommand = command
         if let rootPath = command.rootPath, self.rootPath != rootPath {
@@ -3453,7 +3495,12 @@ final class WorkbenchModel: NSObject, ObservableObject {
             "root=\(command.rootPath ?? "nil") selected=\(command.selectedPaths.count)"
         )
         requestWindowPresentationRefresh()
-        return command
+        // Activation and the distributed notification can arrive in either order.
+        if command.rootPath != nil {
+            requestRefresh(forceFullRefresh: true)
+        } else {
+            consumePendingWorkbenchCommandWithoutRefresh()
+        }
     }
 
     private func consumePendingWorkbenchCommandWithoutRefresh() {
@@ -3463,7 +3510,7 @@ final class WorkbenchModel: NSObject, ObservableObject {
 
         lastHandledWorkbenchCommandID = pendingWorkbenchCommand.id
         self.pendingWorkbenchCommand = nil
-        workbenchCommandStore.clearCommand()
+        workbenchCommandStore.clearCommand(id: pendingWorkbenchCommand.id)
     }
 
     private func finderReadyNotice(
@@ -3477,7 +3524,7 @@ final class WorkbenchModel: NSObject, ObservableObject {
             return .finderCommitReady(selectedCount: selectedCount)
         case .diffSelected:
             return .finderDiffReady(selectedCount: selectedCount)
-        case .openInWorkbench, .refreshNow:
+        case .openInWorkbench, .refreshNow, .addSelected:
             return .finderCommandReady(command: command.command, selectedCount: selectedCount)
         }
     }

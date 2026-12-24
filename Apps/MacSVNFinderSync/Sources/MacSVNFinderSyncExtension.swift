@@ -3,16 +3,9 @@ import CoreTypes
 import FinderSync
 import FinderSyncBridge
 import OSLog
+import os
 import StatusService
 import StatusServiceXPC
-
-private final class FinderMenuActionsBox: @unchecked Sendable {
-    var actions: [FinderMenuActionDescriptor]
-
-    init(actions: [FinderMenuActionDescriptor]) {
-        self.actions = actions
-    }
-}
 
 private struct FinderSelectionContext {
     var menuKind: FIMenuKind
@@ -23,54 +16,95 @@ private struct FinderSelectionContext {
     var rootPath: String?
 }
 
-private actor FinderStatusSnapshotCache {
-    private let resolver = FinderBadgeResolver()
-    private var stores: [String: SQLiteStatusCacheStore] = [:]
-    private var snapshots: [String: (snapshot: BadgeSnapshot?, loadedAt: Date)] = [:]
-    // Finder issues one requestBadgeIdentifier call per visible item, so a short
-    // TTL avoids re-reading the SQLite cache for every file in a directory.
-    private let snapshotTTL: TimeInterval = 2
+private final class FinderStatusSnapshotCache: Sendable {
+    // Finder needs a synchronous menu response. SQLite reads and indexing run off the main thread.
+    private let indexes = OSAllocatedUnfairLock(initialState: [String: FinderStatusIndex]())
+    @MainActor private var visible: [String: Set<URL>] = [:]
+    @MainActor private var directories: [String: Set<URL>] = [:]
+    @MainActor private var published: [String: Set<URL>] = [:]
+    @MainActor private var loads: [String: Task<Void, Never>] = [:]
+    private static let logger = Logger(subsystem: "com.morningstar.MacTortoiseSVN.FinderSync", category: "badges")
 
-    func snapshot(rootPath: String) async -> BadgeSnapshot? {
-        if
-            let cached = snapshots[rootPath],
-            Date().timeIntervalSince(cached.loadedAt) < snapshotTTL
-        {
-            return cached.snapshot
+    func index(for root: String) -> FinderStatusIndex? {
+        indexes.withLock { $0[root] }
+    }
+
+    @MainActor func request(_ url: URL, root: String) {
+        visible[root, default: []].insert(url)
+        if let index = index(for: root) {
+            applyBadge(to: url, index: index)
+        } else if loads[root] == nil {
+            reload(root)
         }
-
-        let snapshot = await loadSnapshot(rootPath: rootPath)
-        snapshots[rootPath] = (snapshot, Date())
-        return snapshot
     }
 
-    func assignments(rootPath: String, visiblePaths: [String]) async -> [FinderBadgeAssignment] {
-        guard let snapshot = await snapshot(rootPath: rootPath) else {
-            return []
+    @MainActor func beginObserving(_ directory: URL, root: String) {
+        directories[root, default: []].insert(directory)
+        reload(root)
+    }
+
+    @MainActor func endObserving(_ directory: URL, root: String) {
+        directories[root]?.remove(directory)
+        if directories[root]?.isEmpty == true {
+            directories[root] = nil
         }
-        return resolver.assignments(for: visiblePaths, snapshot: snapshot)
+        visible[root] = visible[root]?.filter {
+            $0.deletingLastPathComponent().standardizedFileURL.path != directory.standardizedFileURL.path
+        }
+        published[root] = published[root]?.filter { $0.deletingLastPathComponent().path != directory.path }
+        if directories[root] == nil && visible[root]?.isEmpty != false {
+            visible[root] = nil
+            published[root] = nil
+            loads.removeValue(forKey: root)?.cancel()
+            indexes.withLock { $0[root] = nil }
+        }
     }
 
-    func invalidate() {
-        snapshots.removeAll()
+    @MainActor func reloadVisible() {
+        for root in Set(directories.keys).union(visible.keys) {
+            reload(root)
+        }
     }
 
-    private func loadSnapshot(rootPath: String) async -> BadgeSnapshot? {
-        let store: SQLiteStatusCacheStore
-        if let existing = stores[rootPath] {
-            store = existing
-        } else {
-            let databaseURL = StatusServiceConfiguration
-                .development(repositoryRoot: rootPath)
-                .databaseURL
-            guard let created = try? SQLiteStatusCacheStore(databaseURL: databaseURL, readOnly: true) else {
-                return nil
+    @MainActor private func reload(_ root: String) {
+        loads[root]?.cancel()
+        loads[root] = Task { [weak self] in
+            let index = await Self.readIndex(root)
+            guard !Task.isCancelled, let self else { return }
+            loads[root] = nil
+            guard let index else {
+                Self.logger.info("No cached badge snapshot for the observed working copy")
+                return
             }
-            stores[rootPath] = created
-            store = created
+            indexes.withLock { $0[root] = index }
+            let openFolders = Set((directories[root] ?? []).map(\.path))
+            let targets = index.badgeTargets(requested: visible[root] ?? [], openFolders: openFolders)
+            for url in (published[root] ?? []).subtracting(targets) {
+                FIFinderSyncController.default().setBadgeIdentifier("", for: url)
+            }
+            published[root] = targets
+            Self.logger.info("Updating \(targets.count) badges in \(openFolders.count) open directories")
+            for url in targets {
+                applyBadge(to: url, index: index)
+            }
         }
+    }
 
-        return (try? await store.loadSnapshot(for: rootPath)) ?? nil
+    private static func readIndex(_ root: String) async -> FinderStatusIndex? {
+        let databaseURL = StatusServiceConfiguration.defaultDatabaseURL(for: root)
+        do {
+            let store = try SQLiteStatusCacheStore(databaseURL: databaseURL, readOnly: true)
+            guard let snapshot = try await store.loadSnapshot(for: root) else { return nil }
+            return FinderStatusIndex(snapshot: snapshot)
+        } catch {
+            logger.error("Cannot read badge snapshot: \(error.localizedDescription)")
+            return nil
+        }
+    }
+
+    @MainActor private func applyBadge(to url: URL, index: FinderStatusIndex) {
+        let identifier = index.badge(for: url.path)?.badgeIdentifier ?? ""
+        FIFinderSyncController.default().setBadgeIdentifier(identifier, for: url)
     }
 }
 
@@ -96,6 +130,13 @@ public final class FinderSyncExtension: FIFinderSync {
             name: MacSVNMonitoredRootsStore.distributedNotificationName,
             object: nil
         )
+        DistributedNotificationCenter.default().addObserver(
+            self,
+            selector: #selector(handleSnapshotDidChange(_:)),
+            name: StatusServiceHost.snapshotDidChange,
+            object: nil,
+            suspensionBehavior: .deliverImmediately
+        )
         registerKnownBadges()
         reloadMonitoredRoots()
         DistributedNotificationCenter.default().post(
@@ -110,36 +151,34 @@ public final class FinderSyncExtension: FIFinderSync {
     }
 
     public override func beginObservingDirectory(at url: URL) {
+        guard let root = rootPathForURL(url) else { return }
         diagnosticLog("beginObservingDirectory path=\(url.path)")
+        Task { @MainActor [statusSnapshotCache] in
+            statusSnapshotCache.beginObserving(url, root: root)
+        }
     }
 
     public override func endObservingDirectory(at url: URL) {
-        diagnosticLog("endObservingDirectory path=\(url.path)")
+        guard let root = rootPathForURL(url) else { return }
+        Task { @MainActor [statusSnapshotCache] in
+            statusSnapshotCache.endObserving(url, root: root)
+        }
     }
 
     public override func requestBadgeIdentifier(for url: URL) {
-        diagnosticLog("requestBadgeIdentifier path=\(url.path)")
-        let path = url.standardizedFileURL.path
-        guard let rootPath = rootPathForURL(url) else {
-            diagnosticLog("requestBadgeIdentifier skipped: no rootPath")
+        guard let root = rootPathForURL(url) else {
             finderController.setBadgeIdentifier("", for: url)
             return
         }
+        Task { @MainActor [statusSnapshotCache] in
+            statusSnapshotCache.request(url, root: root)
+        }
+    }
 
-        let statusSnapshotCache = self.statusSnapshotCache
-        Task { [statusSnapshotCache] in
-            let assignments = await statusSnapshotCache.assignments(
-                rootPath: rootPath,
-                visiblePaths: [path]
-            )
-            let badgeIdentifier = assignments.first?.badgeIdentifier ?? ""
-
-            await MainActor.run {
-                FIFinderSyncController.default().setBadgeIdentifier(
-                    badgeIdentifier,
-                    for: url
-                )
-            }
+    @objc private func handleSnapshotDidChange(_ notification: Notification) {
+        logger.info("Snapshot changed")
+        Task { @MainActor [statusSnapshotCache] in
+            statusSnapshotCache.reloadVisible()
         }
     }
 
@@ -147,6 +186,7 @@ public final class FinderSyncExtension: FIFinderSync {
         let language = MacSVNLanguageStore().loadLanguage()
         let localizer = MacSVNLocalizer(language: language)
         let menu = NSMenu(title: localizer.finderMenuTitle)
+        menu.autoenablesItems = false
         let context = resolvedSelectionContext(menuKind: menuKind)
         lastMenuSelectionContext = context
         diagnosticLog(
@@ -158,7 +198,7 @@ public final class FinderSyncExtension: FIFinderSync {
             "root=\(context.rootPath ?? "nil")"
         )
 
-        guard context.rootPath != nil else {
+        guard let rootPath = context.rootPath else {
             let fallbackItem = NSMenuItem(
                 title: localizer.title(for: .openInWorkbench),
                 action: #selector(handleOpenInWorkbenchMenuItem(_:)),
@@ -169,7 +209,11 @@ public final class FinderSyncExtension: FIFinderSync {
             return menu
         }
 
-        let resolvedActions = resolveMenuActions(for: context, language: language)
+        let resolvedActions = menuBuilder.actions(
+            for: context.selectedPaths,
+            index: statusSnapshotCache.index(for: rootPath),
+            language: language
+        )
         diagnosticLog(
             "menu actions count=\(resolvedActions.count) states=" +
             resolvedActions
@@ -193,6 +237,11 @@ public final class FinderSyncExtension: FIFinderSync {
     @objc
     private func handleUpdateWorkingCopyMenuItem(_ sender: NSMenuItem) {
         handleMenuCommand(.updateWorkingCopy, sender: sender)
+    }
+
+    @objc
+    private func handleAddSelectedMenuItem(_ sender: NSMenuItem) {
+        handleMenuCommand(.addSelected, sender: sender)
     }
 
     @objc
@@ -226,47 +275,13 @@ public final class FinderSyncExtension: FIFinderSync {
             "handleMenuItem command=\(command.rawValue) selected=\(selectedPaths.count) root=\(rootPath ?? "nil")"
         )
 
-        switch command {
-        case .refreshNow:
-            guard let rootPath else {
-                return
-            }
-            // The extension cannot reach the app-embedded XPC service; saving the
-            // command posts a distributed notification the workbench reacts to.
-            workbenchCommandStore.saveCommand(
-                MacSVNWorkbenchCommand(
-                    command: .refreshNow,
-                    rootPath: rootPath,
-                    selectedPaths: selectedPaths
-                )
-            )
-            let statusSnapshotCache = self.statusSnapshotCache
-            Task { [statusSnapshotCache] in
-                await statusSnapshotCache.invalidate()
-            }
-        case .openInWorkbench, .updateWorkingCopy, .commitSelected, .diffSelected:
-            openHostApp(command: command, rootPath: rootPath, selectedPaths: selectedPaths)
-        }
+        openHostApp(command: command, rootPath: rootPath, selectedPaths: selectedPaths)
     }
 
     private func registerKnownBadges() {
         for badge in FinderBadgeKind.allCases {
-            let imageName: NSImage.Name
-            switch badge {
-            case .modified, .descendantDirty:
-                imageName = NSImage.Name("NSStatusPartiallyAvailable")
-            case .added:
-                imageName = NSImage.Name("NSStatusAvailable")
-            case .deleted:
-                imageName = NSImage.Name("NSStatusUnavailable")
-            case .conflicted:
-                imageName = NSImage.Name("NSCaution")
-            case .unversioned:
-                imageName = NSImage.Name("NSAddTemplate")
-            }
-
             finderController.setBadgeImage(
-                NSImage(named: imageName) ?? finderStatusBadgeImage(for: badge),
+                finderStatusBadgeImage(for: badge),
                 label: badge.badgeLabel,
                 forBadgeIdentifier: badge.badgeIdentifier
             )
@@ -339,7 +354,8 @@ public final class FinderSyncExtension: FIFinderSync {
         let normalizedRoots = Array(
             Set(monitoredRoots.map { URL(fileURLWithPath: $0).standardizedFileURL.path })
         ).sorted()
-        let directoryURLs = normalizedRoots.map(URL.init(fileURLWithPath:))
+        if normalizedRoots == cachedMonitoredRoots && !normalizedRoots.isEmpty { return }
+        let directoryURLs = normalizedRoots.map { URL(fileURLWithPath: $0, isDirectory: true) }
         cachedMonitoredRoots = normalizedRoots
 
         if normalizedRoots.isEmpty {
@@ -355,99 +371,15 @@ public final class FinderSyncExtension: FIFinderSync {
         finderController.directoryURLs = Set(directoryURLs)
     }
 
-    private func resolveMenuActions(
-        for context: FinderSelectionContext,
-        language: MacSVNLanguage
-    ) -> [FinderMenuActionDescriptor] {
-        let fallbackActions = fallbackMenuActions(
-            selectedPaths: context.selectedPaths,
-            rootPath: context.rootPath,
-            language: language
-        )
-
-        guard
-            let rootPath = context.rootPath,
-            !context.selectedPaths.isEmpty
-        else {
-            return fallbackActions
-        }
-
-        let semaphore = DispatchSemaphore(value: 0)
-        let actionsBox = FinderMenuActionsBox(actions: fallbackActions)
-        let startedAt = DispatchTime.now()
-        let statusSnapshotCache = self.statusSnapshotCache
-        let menuBuilder = self.menuBuilder
-        let selectedPaths = context.selectedPaths
-
-        Task { [statusSnapshotCache, actionsBox] in
-            if let snapshot = await statusSnapshotCache.snapshot(rootPath: rootPath) {
-                let resolvedActions = menuBuilder.actions(
-                    for: selectedPaths,
-                    snapshot: snapshot,
-                    language: language
-                )
-                if !resolvedActions.isEmpty {
-                    actionsBox.actions = resolvedActions
-                }
-            }
-            semaphore.signal()
-        }
-
-        let didResolve = semaphore.wait(timeout: .now() + 0.3) == .success
-        let elapsedMs = Int(
-            Double(DispatchTime.now().uptimeNanoseconds - startedAt.uptimeNanoseconds) / 1_000_000
-        )
-        diagnosticLog(
-            "menu resolution kind=\(menuKindDescription(context.menuKind)) " +
-            "didResolve=\(didResolve) elapsedMs=\(elapsedMs)"
-        )
-        return actionsBox.actions
-    }
-
-    private func fallbackMenuActions(
-        selectedPaths: [String],
-        rootPath: String?,
-        language: MacSVNLanguage
-    ) -> [FinderMenuActionDescriptor] {
-        let localizer = MacSVNLocalizer(language: language)
-        let hasSelection = !selectedPaths.isEmpty
-        let canOperate = hasSelection && rootPath != nil
-
-        return [
-            FinderMenuActionDescriptor(
-                command: .updateWorkingCopy,
-                title: localizer.title(for: .updateWorkingCopy),
-                isEnabled: rootPath != nil
-            ),
-            FinderMenuActionDescriptor(
-                command: .commitSelected,
-                title: localizer.title(for: .commitSelected),
-                isEnabled: canOperate
-            ),
-            FinderMenuActionDescriptor(
-                command: .diffSelected,
-                title: localizer.title(for: .diffSelected),
-                isEnabled: canOperate && selectedPaths.count <= 2
-            ),
-            FinderMenuActionDescriptor(
-                command: .refreshNow,
-                title: localizer.title(for: .refreshNow),
-                isEnabled: rootPath != nil
-            ),
-            FinderMenuActionDescriptor(
-                command: .openInWorkbench,
-                title: localizer.title(for: .openInWorkbench)
-            ),
-        ]
-    }
-
     private func resolvedSelectionContext(menuKind: FIMenuKind) -> FinderSelectionContext {
         let selectedURLs = (finderController.selectedItemURLs() ?? [])
             .map(\.standardizedFileURL)
         let targetedURL = finderController.targetedURL()?.standardizedFileURL
 
         let candidateURLs: [URL]
-        if !selectedURLs.isEmpty {
+        if menuKind == .contextualMenuForContainer, let targetedURL {
+            candidateURLs = [targetedURL]
+        } else if !selectedURLs.isEmpty {
             candidateURLs = selectedURLs
         } else if let targetedURL {
             candidateURLs = [targetedURL]
@@ -469,11 +401,7 @@ public final class FinderSyncExtension: FIFinderSync {
     }
 
     private func rootPathForURL(_ url: URL) -> String? {
-        let standardizedURL = url.standardizedFileURL
-        let path = standardizedURL.hasDirectoryPath
-            ? standardizedURL.path
-            : standardizedURL.deletingLastPathComponent().path
-        let standardizedPath = URL(fileURLWithPath: path).standardizedFileURL.path
+        let standardizedPath = url.standardizedFileURL.path
         return cachedMonitoredRoots
             .filter { standardizedPath == $0 || standardizedPath.hasPrefix($0 + "/") }
             .max(by: { $0.count < $1.count })
@@ -606,6 +534,8 @@ public final class FinderSyncExtension: FIFinderSync {
         switch command {
         case .updateWorkingCopy:
             return #selector(handleUpdateWorkingCopyMenuItem(_:))
+        case .addSelected:
+            return #selector(handleAddSelectedMenuItem(_:))
         case .commitSelected:
             return #selector(handleCommitSelectedMenuItem(_:))
         case .diffSelected:
@@ -621,6 +551,8 @@ public final class FinderSyncExtension: FIFinderSync {
 private extension FinderBadgeKind {
     var fillColor: NSColor {
         switch self {
+        case .normal:
+            return NSColor(calibratedRed: 0.12, green: 0.65, blue: 0.31, alpha: 1)
         case .modified, .descendantDirty:
             return NSColor(calibratedRed: 246 / 255, green: 166 / 255, blue: 35 / 255, alpha: 1)
         case .added:

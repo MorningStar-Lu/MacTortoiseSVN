@@ -19,19 +19,22 @@ public struct StatusServiceRequest: Sendable, Hashable, Codable {
     public var rootPath: String?
     public var paths: [String]
     public var forceFullRefresh: Bool
+    public var badgeEntryLimit: Int?
 
     public init(
         id: String = UUID().uuidString,
         method: StatusServiceMethod,
         rootPath: String? = nil,
         paths: [String] = [],
-        forceFullRefresh: Bool = false
+        forceFullRefresh: Bool = false,
+        badgeEntryLimit: Int? = nil
     ) {
         self.id = id
         self.method = method
         self.rootPath = rootPath
         self.paths = paths
         self.forceFullRefresh = forceFullRefresh
+        self.badgeEntryLimit = badgeEntryLimit
     }
 }
 
@@ -91,7 +94,8 @@ public actor StatusServiceCommandProcessor {
             case .refresh:
                 let snapshot = try await host.refresh(
                     rootPath: rootPath,
-                    forceFullRefresh: request.forceFullRefresh
+                    forceFullRefresh: request.forceFullRefresh,
+                    badgeEntryLimit: request.badgeEntryLimit
                 )
                 return StatusServiceResponse(id: request.id, ok: true, snapshot: snapshot)
             case .refreshIfNeeded:

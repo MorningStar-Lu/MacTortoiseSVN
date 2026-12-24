@@ -474,12 +474,17 @@ public actor StatusServiceXPCClient {
         }
     }
 
-    public func refresh(rootPath: String, forceFullRefresh: Bool) async throws -> BadgeSnapshot {
+    public func refresh(
+        rootPath: String,
+        forceFullRefresh: Bool,
+        badgeEntryLimit: Int? = nil
+    ) async throws -> BadgeSnapshot {
         let response = try await handle(
             StatusServiceRequest(
                 method: .refresh,
                 rootPath: rootPath,
-                forceFullRefresh: forceFullRefresh
+                forceFullRefresh: forceFullRefresh,
+                badgeEntryLimit: badgeEntryLimit
             )
         )
         guard response.ok, let snapshot = response.snapshot else {

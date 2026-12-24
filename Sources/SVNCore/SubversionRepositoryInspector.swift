@@ -1,44 +1,5 @@
 import Foundation
 
-final class SVNProcessExitStatusObserver: @unchecked Sendable {
-    private let lock = NSLock()
-    private var continuation: CheckedContinuation<Int32, Never>?
-    private var exitCode: Int32?
-
-    func install(on process: Process) {
-        process.terminationHandler = { [weak self] process in
-            self?.finish(with: process.terminationStatus)
-        }
-    }
-
-    func waitForExit() async -> Int32 {
-        await withCheckedContinuation { continuation in
-            lock.lock()
-            if let exitCode {
-                lock.unlock()
-                continuation.resume(returning: exitCode)
-                return
-            }
-
-            self.continuation = continuation
-            lock.unlock()
-        }
-    }
-
-    private func finish(with exitCode: Int32) {
-        lock.lock()
-        if let continuation {
-            self.continuation = nil
-            lock.unlock()
-            continuation.resume(returning: exitCode)
-            return
-        }
-
-        self.exitCode = exitCode
-        lock.unlock()
-    }
-}
-
 public struct SVNRepositorySummary: Sendable, Hashable, Codable {
     public var workingCopyRoot: String
     public var repositoryURL: String
@@ -269,51 +230,7 @@ public struct ProcessSubversionRunner: SubversionCommandRunning {
     public init() {}
 
     public func run(_ request: SubversionCLIInvocationRequest) async throws -> SubversionCLIInvocationResult {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-        process.arguments = ["svn"] + request.arguments
-
-        var environment = ProcessInfo.processInfo.environment
-        environment["PATH"] = macSVNExtendedExecutablePath(currentPath: environment["PATH"])
-        process.environment = environment
-
-        if let workingDirectory = request.workingDirectory {
-            process.currentDirectoryURL = URL(fileURLWithPath: workingDirectory)
-        }
-
-        let stdoutPipe = Pipe()
-        let stderrPipe = Pipe()
-        process.standardOutput = stdoutPipe
-        process.standardError = stderrPipe
-
-        let exitObserver = SVNProcessExitStatusObserver()
-        exitObserver.install(on: process)
-
-        try process.run()
-        async let stdoutData = readDataToEnd(from: stdoutPipe.fileHandleForReading)
-        async let stderrData = readDataToEnd(from: stderrPipe.fileHandleForReading)
-        async let exitCode = exitObserver.waitForExit()
-        let resolvedStdoutData = await stdoutData
-        let resolvedStderrData = await stderrData
-        process.terminationHandler = nil
-
-        return SubversionCLIInvocationResult(
-            stdout: String(decoding: resolvedStdoutData, as: UTF8.self),
-            stderr: String(decoding: resolvedStderrData, as: UTF8.self),
-            exitCode: await exitCode,
-            stdoutData: resolvedStdoutData,
-            stderrData: resolvedStderrData
-        )
-    }
-
-    private func readDataToEnd(from handle: FileHandle) async -> Data {
-        await withCheckedContinuation { continuation in
-            DispatchQueue.global(qos: .utility).async {
-                let data = handle.readDataToEndOfFile()
-                try? handle.close()
-                continuation.resume(returning: data)
-            }
-        }
+        try await SVNProcess.run(arguments: request.arguments, workingDirectory: request.workingDirectory)
     }
 }
 

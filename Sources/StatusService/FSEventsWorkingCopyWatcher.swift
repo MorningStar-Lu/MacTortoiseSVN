@@ -2,7 +2,7 @@ import CoreServices
 import Foundation
 
 public actor FSEventsWorkingCopyWatcher: WorkingCopyEventWatching {
-    private var eventHandler: (any WorkingCopyEventHandling)?
+    private weak var eventHandler: (any WorkingCopyEventHandling)?
     private var streams: [String: FSEventStreamState] = [:]
     private let latency: CFTimeInterval
     private let coalescingWindowNanoseconds: UInt64

@@ -1,7 +1,7 @@
 import CoreTypes
 import StatusCenter
 import SVNCore
-import XCTest
+import Testing
 
 private actor MockSVNClient: SVNClient {
     let items: [WorkingCopyItem]
@@ -57,8 +57,8 @@ private actor MockSVNClient: SVNClient {
     }
 }
 
-final class StatusCenterTests: XCTestCase {
-    func testWarmStatusIndexKeepsOnlyDirtyEntries() async throws {
+struct StatusCenterTests {
+    @Test func testWarmStatusIndexIncludesCleanAndExcludesIgnoredEntries() async throws {
         let client = MockSVNClient(
             items: [
                 WorkingCopyItem(path: "/repo/README.md", isDirectory: false, status: .modified),
@@ -70,12 +70,12 @@ final class StatusCenterTests: XCTestCase {
         let center = StatusCenter(client: client, configuration: .recommended)
         let snapshot = try await center.warmStatusIndex(for: "/repo")
 
-        XCTAssertEqual(snapshot.entries.count, 1)
-        XCTAssertEqual(snapshot.entries["/repo/README.md"], .modified)
-        XCTAssertNil(snapshot.entries["/repo/Docs"])
+        #expect(snapshot.entries.count == 2)
+        #expect(snapshot.entries["/repo/README.md"] == .modified)
+        #expect(snapshot.entries["/repo/Docs"] == .normal)
     }
 
-    func testWarmStatusIndexTreatsPropertyOnlyChangesAsModifiedBadges() async throws {
+    @Test func testWarmStatusIndexTreatsPropertyOnlyChangesAsModifiedBadges() async throws {
         let client = MockSVNClient(
             items: [
                 WorkingCopyItem(
@@ -90,7 +90,7 @@ final class StatusCenterTests: XCTestCase {
         let center = StatusCenter(client: client, configuration: .recommended)
         let snapshot = try await center.warmStatusIndex(for: "/repo")
 
-        XCTAssertEqual(snapshot.entries.count, 1)
-        XCTAssertEqual(snapshot.entries["/repo/project.xcodeproj"], .modified)
+        #expect(snapshot.entries.count == 1)
+        #expect(snapshot.entries["/repo/project.xcodeproj"] == .modified)
     }
 }

@@ -1,7 +1,8 @@
 @testable import SVNCore
 import CoreTypes
+import Foundation
 import StatusCenter
-import XCTest
+import Testing
 
 actor RecordingRunner: RustBridgeCommandRunning {
     private var results: [RustBridgeInvocationResult]
@@ -25,19 +26,40 @@ actor RecordingRunner: RustBridgeCommandRunning {
     }
 }
 
-final class RustCommandBridgeSVNClientTests: XCTestCase {
-    func testExtendedExecutablePathPrependsPreferredToolLocationsWithoutDuplicates() {
-        let path = macSVNExtendedExecutablePath(
-            currentPath: "/usr/bin:/custom/bin:/opt/homebrew/bin"
-        )
+struct RustCommandBridgeSVNClientTests {
+    @Test func testExtendedExecutablePathPrependsPreferredToolLocationsWithoutDuplicates() {
+        let tools = SVNToolchain(environment: [
+            "PATH": "/usr/bin:/custom/bin:/opt/homebrew/bin:.:relative/bin::",
+        ])
 
-        XCTAssertEqual(
-            path,
-            "/opt/homebrew/bin:/usr/local/bin:/Applications/Xcode.app/Contents/Developer/usr/bin:/usr/bin:/bin:/usr/sbin:/sbin:/custom/bin"
-        )
+        #expect(tools.searchPaths == [
+            "/opt/homebrew/bin", "/usr/local/bin", "/opt/local/bin",
+            "/Applications/Xcode.app/Contents/Developer/usr/bin",
+            "/usr/bin", "/bin", "/usr/sbin", "/sbin", "/custom/bin",
+        ])
     }
 
-    func testBadgeStatusUsesSnapshotBridgeAndStatusCenterStoresSnapshot() async throws {
+    @Test func testToolOverridesWithMinimalPath() throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        let bin = directory.appending(path: "bin")
+        try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let cargo = bin.appending(path: "cargo")
+        let svn = bin.appending(path: "自定义 svn")
+        for url in [cargo, svn] {
+            try FileManager.default.createSymbolicLink(atPath: url.path, withDestinationPath: "/usr/bin/true")
+        }
+        let tools = SVNToolchain(environment: [
+            "PATH": "/usr/bin:/bin",
+            "CARGO_HOME": directory.path,
+            "MACSVN_SVN_BINARY": svn.path,
+        ])
+        #expect(tools.cargo == cargo.path)
+        #expect(tools.svn == svn.path)
+    }
+
+    @Test func testBadgeStatusRequestsNormalAndUnversionedEntries() async throws {
         let json = """
         {"kind":"snapshot","root":"/repo","entries":[{"path":"/repo/README.md","status":"modified","props_modified":false,"is_directory":false},{"path":"/repo/project.xcodeproj","status":"normal","props_modified":true,"is_directory":true}]}
         """
@@ -58,13 +80,15 @@ final class RustCommandBridgeSVNClientTests: XCTestCase {
         let snapshot = try await center.warmStatusIndex(for: "/repo")
         let requests = await runner.requests()
 
-        XCTAssertEqual(snapshot.entries["/repo/README.md"], .modified)
-        XCTAssertEqual(snapshot.entries["/repo/project.xcodeproj"], .modified)
-        XCTAssertEqual(requests.count, 1)
-        XCTAssertTrue(requests[0].arguments.contains("bridge-snapshot"))
+        #expect(snapshot.entries["/repo/README.md"] == .modified)
+        #expect(snapshot.entries["/repo/project.xcodeproj"] == .modified)
+        #expect(requests.count == 1)
+        #expect(requests[0].arguments.contains("bridge-status"))
+        #expect(requests[0].arguments.contains("--include-normal"))
+        #expect(requests[0].arguments.contains("--include-unversioned"))
     }
 
-    func testCommitSheetStatusUsesRawStatusBridge() async throws {
+    @Test func testCommitSheetStatusUsesRawStatusBridge() async throws {
         let json = """
         {"kind":"status","root":"/repo","entries":[{"path":"/repo/new-file.txt","status":"unversioned","props_modified":false,"is_directory":false}]}
         """
@@ -84,12 +108,12 @@ final class RustCommandBridgeSVNClientTests: XCTestCase {
         let items = try await client.status(at: "/repo", options: .commitSheet, context: .foreground)
         let requests = await runner.requests()
 
-        XCTAssertEqual(items.count, 1)
-        XCTAssertEqual(items[0].status, .unversioned)
-        XCTAssertTrue(requests[0].arguments.contains("bridge-status"))
+        #expect(items.count == 1)
+        #expect(items[0].status == .unversioned)
+        #expect(requests[0].arguments.contains("bridge-status"))
     }
 
-    func testAddUsesBridgeAddCommand() async throws {
+    @Test func testAddUsesBridgeAddCommand() async throws {
         let json = """
         {"kind":"add","path_count":1}
         """
@@ -114,14 +138,14 @@ final class RustCommandBridgeSVNClientTests: XCTestCase {
         )
         let requests = await runner.requests()
 
-        XCTAssertEqual(requests.count, 1)
-        XCTAssertTrue(requests[0].arguments.contains("bridge-add"))
-        XCTAssertTrue(requests[0].arguments.contains("--path"))
-        XCTAssertTrue(requests[0].arguments.contains("--depth"))
-        XCTAssertTrue(requests[0].arguments.contains("files"))
+        #expect(requests.count == 1)
+        #expect(requests[0].arguments.contains("bridge-add"))
+        #expect(requests[0].arguments.contains("--path"))
+        #expect(requests[0].arguments.contains("--depth"))
+        #expect(requests[0].arguments.contains("files"))
     }
 
-    func testCommitUsesBridgeCommitCommandAndReturnsRevision() async throws {
+    @Test func testCommitUsesBridgeCommitCommandAndReturnsRevision() async throws {
         let json = """
         {"kind":"commit","revision":42}
         """
@@ -147,14 +171,14 @@ final class RustCommandBridgeSVNClientTests: XCTestCase {
         )
         let requests = await runner.requests()
 
-        XCTAssertEqual(revision, 42)
-        XCTAssertEqual(requests.count, 1)
-        XCTAssertTrue(requests[0].arguments.contains("bridge-commit"))
-        XCTAssertTrue(requests[0].arguments.contains("--message"))
-        XCTAssertTrue(requests[0].arguments.contains("Add new file"))
+        #expect(revision == 42)
+        #expect(requests.count == 1)
+        #expect(requests[0].arguments.contains("bridge-commit"))
+        #expect(requests[0].arguments.contains("--message"))
+        #expect(requests[0].arguments.contains("Add new file"))
     }
 
-    func testShelveUsesSubversionShelveCommand() async throws {
+    @Test func testShelveUsesSubversionShelveCommand() async throws {
         let rustRunner = RecordingRunner(results: [])
         let svnRunner = RecordingSubversionRunner(
             results: [
@@ -177,11 +201,11 @@ final class RustCommandBridgeSVNClientTests: XCTestCase {
         )
         let requests = await svnRunner.requests()
 
-        XCTAssertEqual(requests.count, 1)
-        XCTAssertEqual(requests[0].arguments, ["shelve", "--", "shelf-a", "/repo/README.md"])
+        #expect(requests.count == 1)
+        #expect(requests[0].arguments == ["shelve", "--", "shelf-a", "/repo/README.md"])
     }
 
-    func testUnshelveUsesSubversionUnshelveCommand() async throws {
+    @Test func testUnshelveUsesSubversionUnshelveCommand() async throws {
         let rustRunner = RecordingRunner(results: [])
         let svnRunner = RecordingSubversionRunner(
             results: [
@@ -200,7 +224,7 @@ final class RustCommandBridgeSVNClientTests: XCTestCase {
         try await client.unshelve(name: "shelf-a", context: .foreground)
         let requests = await svnRunner.requests()
 
-        XCTAssertEqual(requests.count, 1)
-        XCTAssertEqual(requests[0].arguments, ["unshelve", "--", "shelf-a"])
+        #expect(requests.count == 1)
+        #expect(requests[0].arguments == ["unshelve", "--", "shelf-a"])
     }
 }
